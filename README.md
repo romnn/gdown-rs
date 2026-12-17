@@ -134,17 +134,21 @@ client.
 ### Download a file
 
 ```rust
-use gdown::{download, DownloadOptions};
+use gdown::{download, DownloadOptions, Options};
 
-fn main() -> Result<(), gdown::Error> {
+#[tokio::main]
+async fn main() -> Result<(), gdown::Error> {
     let opts = DownloadOptions {
         url: Some("https://drive.google.com/uc?id=FILE_ID".to_string()),
-        output: Some("output.bin".to_string()),
-        quiet: true,
+        options: Options {
+            output: Some("output.bin".to_string()),
+            quiet: true,
+            ..Options::default()
+        },
         ..DownloadOptions::default()
     };
 
-    let _path = download(&opts)?;
+    let _path = download(&opts).await?;
     Ok(())
 }
 ```
@@ -152,16 +156,20 @@ fn main() -> Result<(), gdown::Error> {
 ### Download a folder
 
 ```rust
-use gdown::{download_folder, DownloadFolderOptions};
+use gdown::{download_folder, DownloadFolderOptions, Options};
 
-fn main() -> Result<(), gdown::Error> {
+#[tokio::main]
+async fn main() -> Result<(), gdown::Error> {
     let opts = DownloadFolderOptions {
         url: Some("https://drive.google.com/drive/folders/FOLDER_ID".to_string()),
-        output: Some("./out/".to_string()),
+        options: Options {
+            output: Some("./out/".to_string()),
+            ..Options::default()
+        },
         ..DownloadFolderOptions::default()
     };
 
-    let _result = download_folder(&opts)?;
+    let _files = download_folder(&opts).await?;
     Ok(())
 }
 ```
