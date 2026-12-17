@@ -1,5 +1,21 @@
 # gdown (Rust)
 
+<p align="center">
+  <a href="https://github.com/romnn/gdown-rs/actions/workflows/build.yaml"
+    ><img
+      alt="build status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/gdown-rs/build.yaml?branch=main&label=build"
+  /></a>
+  <a href="https://github.com/romnn/gdown-rs/actions/workflows/test.yaml"
+    ><img
+      alt="test status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/gdown-rs/test.yaml?branch=main&label=test"
+  /></a>
+  <a href="https://deps.rs/repo/github/romnn/gdown-rs"
+    ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/gdown-rs/status.svg"
+  /></a>
+</p>
+
 This repository is a Rust port of the upstream Python project:
 
 - https://github.com/wkentaro/gdown
@@ -31,7 +47,13 @@ The main goal is the same as upstream: download files (and folders) from Google 
 
 ### CLI
 
+Pick one:
+
 ```bash
+# With Homebrew
+brew install --cask romnn/tap/gdown
+
+# From source, which compiles it and takes a few minutes
 cargo install --locked --git https://github.com/romnn/gdown-rs gdown-cli
 ```
 
