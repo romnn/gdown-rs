@@ -111,11 +111,12 @@ gdown FILE_ID --speed 10MB
 
 ## Library usage
 
-Add to `Cargo.toml`:
+Add to `Cargo.toml`, with Tokio to run the async calls:
 
 ```toml
 [dependencies]
 gdown = { git = "https://github.com/romnn/gdown-rs" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Rustls is the default TLS backend. To use the platform-native TLS backend instead:
