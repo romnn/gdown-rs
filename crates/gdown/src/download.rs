@@ -327,60 +327,56 @@ async fn download_to_file(
         dir.join(format!("{basename}.part"))
     };
 
-    let mut open_options = tokio::fs::OpenOptions::new();
-    open_options.create(true);
-    if resume {
-        open_options.append(true);
-    } else {
-        // A fresh download restarts from byte zero: a `.part` left behind by a failed
-        // earlier attempt must be truncated here, or the full response body would be
-        // appended after the stale partial bytes and the corrupt result renamed into
-        // place as if it were the real file.
-        open_options.write(true).truncate(true);
-    }
-    let mut f = open_options.open(&tmp_file).await?;
-
-    let mut start_size = f.metadata().await?.len();
-    if start_size > 0 && resume {
-        let mut headers = HeaderMap::new();
-        let range_value = format!("bytes={start_size}-");
-        let header_value: HeaderValue = range_value
-            .parse()
-            .map_err(|e| Error::Parse(format!("invalid header value: {e}")))?;
-        headers.insert(RANGE, header_value);
-        res = client.get(current_url).headers(headers).send().await?;
-
-        if res.status().as_u16() == 200 {
-            f.flush().await?;
-            drop(f);
-            let _ = tokio::fs::remove_file(&tmp_file).await;
-            f = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&tmp_file)
-                .await?;
-            start_size = 0;
+    // The file closes at the end of this block, before the rename moves it into place.
+    {
+        let mut open_options = tokio::fs::OpenOptions::new();
+        open_options.create(true);
+        if resume {
+            open_options.append(true);
+        } else {
+            // A fresh download restarts from byte zero: a `.part` left behind by a failed
+            // earlier attempt must be truncated here, or the full response body would be
+            // appended after the stale partial bytes and the corrupt result renamed into
+            // place as if it were the real file.
+            open_options.write(true).truncate(true);
         }
+        let mut f = open_options.open(&tmp_file).await?;
+
+        let mut start_size = f.metadata().await?.len();
+        if start_size > 0 && resume {
+            let mut headers = HeaderMap::new();
+            let range_value = format!("bytes={start_size}-");
+            let header_value: HeaderValue = range_value
+                .parse()
+                .map_err(|e| Error::Parse(format!("invalid header value: {e}")))?;
+            headers.insert(RANGE, header_value);
+            res = client.get(current_url).headers(headers).send().await?;
+
+            if res.status().as_u16() == 200 {
+                // The server ignored the range and sends the whole file, so the partial bytes go.
+                f = tokio::fs::File::create(&tmp_file).await?;
+                start_size = 0;
+            }
+        }
+
+        if !opts.options.quiet {
+            log_download_info(url_origin, current_url, output, resume, &tmp_file);
+        }
+
+        let total = content_length(&res).map(|v| v + start_size);
+        let progress = opts.options.progress.as_deref();
+
+        stream_response(
+            &mut res,
+            &mut f,
+            progress,
+            total,
+            opts.options.speed,
+            start_size,
+        )
+        .await?;
     }
 
-    if !opts.options.quiet {
-        log_download_info(url_origin, current_url, output, resume, &tmp_file);
-    }
-
-    let total = content_length(&res).map(|v| v + start_size);
-    let progress = opts.options.progress.as_deref();
-
-    stream_response(
-        &mut res,
-        &mut f,
-        progress,
-        total,
-        opts.options.speed,
-        start_size,
-    )
-    .await?;
-
-    drop(f);
     tokio::fs::rename(&tmp_file, output).await?;
 
     Ok(Some(output.to_string()))

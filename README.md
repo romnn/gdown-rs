@@ -1,5 +1,21 @@
 # gdown (Rust)
 
+<p align="center">
+  <a href="https://github.com/romnn/gdown-rs/actions/workflows/build.yaml"
+    ><img
+      alt="build status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/gdown-rs/build.yaml?branch=main&label=build"
+  /></a>
+  <a href="https://github.com/romnn/gdown-rs/actions/workflows/test.yaml"
+    ><img
+      alt="test status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/gdown-rs/test.yaml?branch=main&label=test"
+  /></a>
+  <a href="https://deps.rs/repo/github/romnn/gdown-rs"
+    ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/gdown-rs/status.svg"
+  /></a>
+</p>
+
 This repository is a Rust port of the upstream Python project:
 
 - https://github.com/wkentaro/gdown
@@ -31,7 +47,13 @@ The main goal is the same as upstream: download files (and folders) from Google 
 
 ### CLI
 
+Pick one:
+
 ```bash
+# With Homebrew
+brew install --cask romnn/tap/gdown
+
+# From source, which compiles it and takes a few minutes
 cargo install --locked --git https://github.com/romnn/gdown-rs gdown-cli
 ```
 
@@ -89,11 +111,12 @@ gdown FILE_ID --speed 10MB
 
 ## Library usage
 
-Add to `Cargo.toml`:
+Add to `Cargo.toml`, with Tokio to run the async calls:
 
 ```toml
 [dependencies]
 gdown = { git = "https://github.com/romnn/gdown-rs" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Rustls is the default TLS backend. To use the platform-native TLS backend instead:
@@ -112,17 +135,21 @@ client.
 ### Download a file
 
 ```rust
-use gdown::{download, DownloadOptions};
+use gdown::{download, DownloadOptions, Options};
 
-fn main() -> Result<(), gdown::Error> {
+#[tokio::main]
+async fn main() -> Result<(), gdown::Error> {
     let opts = DownloadOptions {
         url: Some("https://drive.google.com/uc?id=FILE_ID".to_string()),
-        output: Some("output.bin".to_string()),
-        quiet: true,
+        options: Options {
+            output: Some("output.bin".to_string()),
+            quiet: true,
+            ..Options::default()
+        },
         ..DownloadOptions::default()
     };
 
-    let _path = download(&opts)?;
+    let _path = download(&opts).await?;
     Ok(())
 }
 ```
@@ -130,16 +157,20 @@ fn main() -> Result<(), gdown::Error> {
 ### Download a folder
 
 ```rust
-use gdown::{download_folder, DownloadFolderOptions};
+use gdown::{download_folder, DownloadFolderOptions, Options};
 
-fn main() -> Result<(), gdown::Error> {
+#[tokio::main]
+async fn main() -> Result<(), gdown::Error> {
     let opts = DownloadFolderOptions {
         url: Some("https://drive.google.com/drive/folders/FOLDER_ID".to_string()),
-        output: Some("./out/".to_string()),
+        options: Options {
+            output: Some("./out/".to_string()),
+            ..Options::default()
+        },
         ..DownloadFolderOptions::default()
     };
 
-    let _result = download_folder(&opts)?;
+    let _files = download_folder(&opts).await?;
     Ok(())
 }
 ```
