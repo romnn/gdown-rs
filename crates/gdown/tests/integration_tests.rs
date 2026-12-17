@@ -135,8 +135,7 @@ fn test_gdrive_confirmation_uc_export_link() -> eyre::Result<()> {
 
 #[test]
 fn test_gdrive_confirmation_download_url_json() -> eyre::Result<()> {
-    let html =
-        "something \"downloadUrl\":\"https://example.com/download\\u003did\\u0026token\" else";
+    let html = r#"something "downloadUrl":"https://example.com/download\u003did\u0026token" else"#;
     let url = url_from_gdrive_confirmation(html)?;
     assert_eq!(url, "https://example.com/download=id&token");
     Ok(())

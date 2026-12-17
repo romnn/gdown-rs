@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn test_sanitize_filename_slashes() {
-        assert_eq!(sanitize_filename("path/to\\file"), "path_to_file");
+        assert_eq!(sanitize_filename(r"path/to\file"), "path_to_file");
     }
 
     #[test]
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn test_sanitize_filename_quotes() {
         assert_eq!(sanitize_filename("'quoted'"), "quoted");
-        assert_eq!(sanitize_filename("\"double\""), "double");
+        assert_eq!(sanitize_filename(r#""double""#), "double");
     }
 
     #[test]

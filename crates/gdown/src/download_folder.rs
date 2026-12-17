@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn sanitized_local_path_contains_traversal() {
         assert_eq!(
-            sanitized_local_path(Path::new("/dest"), "../outside/..\\evil"),
+            sanitized_local_path(Path::new("/dest"), r"../outside/..\evil"),
             Path::new("/dest/_/outside/.._evil")
         );
     }

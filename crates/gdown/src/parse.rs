@@ -214,7 +214,7 @@ pub fn url_from_gdrive_confirmation(contents: &str) -> Result<String> {
     if let Some(caps) = DOWNLOAD_URL_RE.captures(contents)
         && let Some(m) = caps.get(1)
     {
-        let url = m.as_str().replace("\\u003d", "=").replace("\\u0026", "&");
+        let url = m.as_str().replace(r"\u003d", "=").replace(r"\u0026", "&");
         return Ok(url);
     }
 
@@ -257,7 +257,7 @@ pub fn filename_from_content_disposition(raw: &str) -> Option<String> {
         }
     }
 
-    if let Some((_, rest)) = decoded.split_once("attachment; filename=\"")
+    if let Some((_, rest)) = decoded.split_once(r#"attachment; filename=""#)
         && let Some((filename, _)) = rest.split_once('"')
     {
         let filename = sanitize_filename(filename);
@@ -693,7 +693,7 @@ mod tests {
     #[test]
     fn test_decode_unicode_escapes_hex() {
         assert_eq!(decode_unicode_escapes(r"\x5b\x5d"), "[]");
-        assert_eq!(decode_unicode_escapes(r"\x22hello\x22"), "\"hello\"");
+        assert_eq!(decode_unicode_escapes(r"\x22hello\x22"), r#""hello""#);
     }
 
     #[test]
@@ -707,22 +707,22 @@ mod tests {
         assert_eq!(decode_unicode_escapes(r"\n"), "\n");
         assert_eq!(decode_unicode_escapes(r"\r"), "\r");
         assert_eq!(decode_unicode_escapes(r"\t"), "\t");
-        assert_eq!(decode_unicode_escapes(r"\\"), "\\");
+        assert_eq!(decode_unicode_escapes(r"\\"), r"\");
         assert_eq!(decode_unicode_escapes(r"\'"), "'");
-        assert_eq!(decode_unicode_escapes(r#"\""#), "\"");
+        assert_eq!(decode_unicode_escapes(r#"\""#), r#"""#);
         assert_eq!(decode_unicode_escapes(r"\/"), "/");
     }
 
     #[test]
     fn test_decode_unicode_escapes_passthrough() {
         assert_eq!(decode_unicode_escapes("plain text"), "plain text");
-        assert_eq!(decode_unicode_escapes(r"\z"), "\\z");
+        assert_eq!(decode_unicode_escapes(r"\z"), r"\z");
     }
 
     #[test]
     fn test_decode_unicode_escapes_malformed() {
-        assert_eq!(decode_unicode_escapes(r"\xZZ"), "\\xZZ");
-        assert_eq!(decode_unicode_escapes(r"\uZZZZ"), "\\uZZZZ");
+        assert_eq!(decode_unicode_escapes(r"\xZZ"), r"\xZZ");
+        assert_eq!(decode_unicode_escapes(r"\uZZZZ"), r"\uZZZZ");
     }
 
     #[test]
