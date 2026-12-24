@@ -146,6 +146,8 @@ pub async fn read_response_limited(res: Response) -> Result<String> {
 ///
 /// Leading and trailing whitespace or quotes are removed, path separators become underscores,
 /// and non-breaking spaces become ordinary spaces.
+/// On Windows, the other characters it forbids in names become underscores too, and trailing dots
+/// and spaces are removed.
 /// Empty names and the special components `.` and `..` become `_`.
 #[must_use]
 pub fn sanitize_filename(name: &str) -> String {
@@ -154,11 +156,17 @@ pub fn sanitize_filename(name: &str) -> String {
         .trim_matches(['\'', '"'])
         .replace(['/', '\\'], "_")
         .replace('\u{00A0}', " ");
-    let cleaned = cleaned.trim();
+    let mut cleaned = cleaned.trim().to_string();
+    if cfg!(windows) {
+        cleaned = cleaned
+            .replace(|c: char| c.is_control() || r#"<>:"|?*"#.contains(c), "_")
+            .trim_end_matches(['.', ' '])
+            .to_string();
+    }
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "_".to_string()
     } else {
-        cleaned.to_string()
+        cleaned
     }
 }
 
@@ -210,5 +218,28 @@ mod tests {
     #[test]
     fn test_sanitize_filename_whitespace_padding() {
         assert_eq!(sanitize_filename("  file.txt  "), "file.txt");
+    }
+
+    #[test]
+    fn test_sanitize_filename_names_windows_forbids() {
+        let names = [
+            "C:notes.txt",
+            "What now?.pdf",
+            "a\tb<c>.txt",
+            "trailing. .",
+            "...",
+        ];
+        let expected = if cfg!(windows) {
+            [
+                "C_notes.txt",
+                "What now_.pdf",
+                "a_b_c_.txt",
+                "trailing",
+                "_",
+            ]
+        } else {
+            names
+        };
+        assert_eq!(names.map(sanitize_filename), expected);
     }
 }

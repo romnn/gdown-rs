@@ -1,5 +1,7 @@
 //! Defines errors returned by download, parsing, and extraction operations.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// An error produced by the `gdown` library.
@@ -20,6 +22,13 @@ pub enum Error {
     /// Google Drive metadata or an HTTP header could not be interpreted.
     #[error("{0}")]
     Parse(String),
+
+    /// Something already exists where a file with a remote name would go.
+    #[error("{path} already exists; remove it, or use --continue to skip existing files")]
+    AlreadyExists {
+        /// Local path that the download would have replaced.
+        path: PathBuf,
+    },
 
     /// An archive format is unsupported or its contents could not be extracted.
     #[error("{0}")]

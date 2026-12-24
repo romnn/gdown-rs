@@ -1,0 +1,4 @@
+//! Runs the `gdown` binary against a local stand-in for Google Drive.
+
+mod fake_drive;
+mod local_names;

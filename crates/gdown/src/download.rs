@@ -40,10 +40,13 @@ pub struct DownloadOptions {
 /// return [`None`].
 /// Filesystem transfers use a `.part` file and rename it only after the response is written
 /// successfully.
+/// An existing file is replaced only when [`Options::output`] names it.
 ///
 /// # Errors
 ///
-/// Returns an error when options conflict, HTTP or filesystem operations fail, Google Drive
+/// Returns [`Error::AlreadyExists`] when the name taken from the response or URL is in use and
+/// the download does not resume.
+/// Returns another error when options conflict, HTTP or filesystem operations fail, Google Drive
 /// confirmation data cannot be resolved, or resumption finds ambiguous partial files.
 #[tracing::instrument(
     name = "download",
@@ -135,28 +138,31 @@ pub async fn download(opts: &DownloadOptions) -> Result<Option<String>> {
     })
     .unwrap_or_else(|| "download".to_string());
 
-    let mut output = opts
-        .options
-        .output
-        .clone()
-        .unwrap_or_else(|| filename_from_url.clone());
-
-    if output == "-" {
-        return download_to_stdout(res, opts, &url_origin, &current_url).await;
-    }
-
-    if output.ends_with(std::path::MAIN_SEPARATOR) {
-        let output_dir = Path::new(&output);
-        if !output_dir.exists() {
-            tokio::fs::create_dir_all(output_dir).await?;
+    let output = match opts.options.output.as_deref() {
+        Some("-") => return download_to_stdout(res, opts, &url_origin, &current_url).await,
+        Some(path) if !path.ends_with(std::path::MAIN_SEPARATOR) => path.to_string(),
+        directory => {
+            let directory = Path::new(directory.unwrap_or_default());
+            tokio::fs::create_dir_all(directory).await?;
+            let path = directory.join(&filename_from_url);
+            ensure_replaces_nothing(&path, opts.options.resume)?;
+            path.to_string_lossy().to_string()
         }
-        output = output_dir
-            .join(&filename_from_url)
-            .to_string_lossy()
-            .to_string();
-    }
+    };
 
     download_to_file(&client, res, &current_url, &url_origin, &output, opts).await
+}
+
+/// Fails if a file whose name the remote side picked would replace something local.
+///
+/// A file that is already there is fine when resuming, which skips it.
+pub(crate) fn ensure_replaces_nothing(path: &Path, resume: bool) -> Result<()> {
+    if path.exists() && !(resume && path.is_file()) {
+        return Err(Error::AlreadyExists {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
 async fn resolve_gdrive_response(
