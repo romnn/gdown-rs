@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use clap::Parser;
 use gdown::download_folder::DownloadFolderOptions;
-use gdown::error::Error;
 use gdown::progress::IndicatifProgress;
 use gdown::types::Options;
 use gdown::{DownloadOptions, download};
@@ -169,18 +168,12 @@ async fn run(cli: Cli) -> i32 {
         download(&opts).await.map(|_| ())
     };
 
-    if let Err(e) = result {
-        match e {
-            Error::FileUrlRetrieval(ref msg) => {
-                tracing::error!(message = %msg, "file url retrieval failed");
-            }
-            Error::FolderLimit(ref msg) => {
-                tracing::error!(message = %msg, "folder file limit exceeded");
-            }
-            _ => {
-                tracing::error!(error = %e, "unhandled error");
-            }
-        }
+    if let Err(err) = result {
+        // As an error value, the log line includes its sources.
+        tracing::error!(
+            error = &err as &(dyn std::error::Error + 'static),
+            "download failed"
+        );
         return 1;
     }
 
@@ -198,7 +191,11 @@ async fn main() {
             EnvFilter::new("info")
         }
     });
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    // Standard output carries the file when it is written there.
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .init();
 
     process::exit(run(cli).await);
 }

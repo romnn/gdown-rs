@@ -48,9 +48,14 @@ pub fn build_client(
         .cookie_store(use_cookies);
 
     if let Some(proxy_url) = proxy {
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(Error::Http)?;
+        // The error of `reqwest` contains the URL, which can include a password.
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| {
+            Error::InvalidInput(
+                "invalid proxy URL; percent-encode special characters in its user name and password"
+                    .to_string(),
+            )
+        })?;
         builder = builder.proxy(proxy);
-        tracing::info!(proxy_url = %proxy_url, "using proxy");
     }
 
     Ok(builder.build()?)

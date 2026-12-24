@@ -9,6 +9,10 @@
   another program. It does not continue a `.part` file of an earlier version either: rename that file
   to continue it.
 - **On Windows, characters that are not allowed in file names become `_`.**
+- **Logs go to stderr.** With `-O -`, stdout carries nothing but the file.
+- **Error messages include the reason, such as a refused connection.**
+- **gdown no longer prints the `--proxy` URL, which can include a password.**
+- **In folder downloads, the progress bar starts anew for each file.**
 
 ## v0.1.1
 

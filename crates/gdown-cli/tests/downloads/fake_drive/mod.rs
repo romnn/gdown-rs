@@ -105,7 +105,10 @@ impl FakeDrive {
             .current_dir(directory)
             .env_remove("RUST_LOG")
             .arg("--no-check-certificate")
-            .arg(format!("--proxy=http://{}", self.address));
+            .arg(format!(
+                "--proxy=http://user:proxy-password@{}",
+                self.address
+            ));
         command
     }
 }

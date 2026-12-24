@@ -20,9 +20,9 @@ rustls = ["reqwest/rustls"]
 rustls-no-provider = ["reqwest/rustls-no-provider"]
 
 [package.metadata.cargo-fc]
-# The CLI covers `indicatif` with the default TLS backend; crossing it with every
-# forwarded backend adds no gdown-specific behavior.
+# Crossing `indicatif` with every forwarded TLS backend adds no gdown-specific behavior.
 exclude_features = ["indicatif"]
+include_feature_sets = [["default", "indicatif"]]
 mutually_exclusive_features = [[
   "default",
   "default-tls",
