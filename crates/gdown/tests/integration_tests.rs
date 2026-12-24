@@ -5,88 +5,8 @@ use std::path::Path;
 
 use gdown::download_folder::DownloadFolderOptions;
 use gdown::error::Error;
-use gdown::parse::{
-    confirm_token_from_headers, confirm_token_from_html, parse_folder_page,
-    url_from_gdrive_confirmation,
-};
-use gdown::{DownloadOptions, download, is_google_drive_url, parse_url};
-
-#[test]
-fn test_parse_url_open_link() {
-    let fid = "0B_NiLAzvehC9R2stRmQyM3ZiVjQ";
-    let url = format!("https://drive.google.com/open?id={fid}");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-    assert!(!result.is_download_link);
-}
-
-#[test]
-fn test_parse_url_uc_link() {
-    let fid = "0B_NiLAzvehC9R2stRmQyM3ZiVjQ";
-    let url = format!("https://drive.google.com/uc?id={fid}");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-    assert!(result.is_download_link);
-}
-
-#[test]
-fn test_parse_url_file_view_link() {
-    let fid = "0B_NiLAzvehC9R2stRmQyM3ZiVjQ";
-    let url = format!("https://drive.google.com/file/d/{fid}/view?usp=sharing");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-    assert!(!result.is_download_link);
-}
-
-#[test]
-fn test_parse_url_subdomain_uc_link() {
-    let fid = "0B_NiLAzvehC9R2stRmQyM3ZiVjQ";
-    let url =
-        format!("https://drive.google.com/a/jsk.imi.i.u-tokyo.ac.jp/uc?id={fid}&export=download");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-    assert!(result.is_download_link);
-}
-
-#[test]
-fn test_parse_url_non_gdrive() {
-    let result = parse_url("https://example.com/somefile.zip");
-    assert!(result.file_id.is_none());
-    assert!(!result.is_download_link);
-}
-
-#[test]
-fn test_parse_url_document_edit() {
-    let fid = "abcdef123456";
-    let url = format!("https://docs.google.com/document/d/{fid}/edit");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-    assert!(!result.is_download_link);
-}
-
-#[test]
-fn test_parse_url_spreadsheets_view() {
-    let fid = "spreadsheet_id_xyz";
-    let url = format!("https://docs.google.com/spreadsheets/d/{fid}/view");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-}
-
-#[test]
-fn test_parse_url_presentation_view() {
-    let fid = "slides_id_abc";
-    let url = format!("https://docs.google.com/presentation/d/{fid}/view");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-}
-
-#[test]
-fn test_parse_url_file_with_user_number() {
-    let fid = "abcdef";
-    let url = format!("https://drive.google.com/file/u/0/d/{fid}/view");
-    let result = parse_url(&url);
-    assert_eq!(result.file_id.as_deref(), Some(fid));
-}
+use gdown::parse::{parse_folder_page, url_from_gdrive_confirmation};
+use gdown::{DownloadOptions, download, is_google_drive_url};
 
 #[test]
 fn test_is_google_drive_url_positive() {
@@ -310,53 +230,5 @@ fn test_extractall_default_dest() -> eyre::Result<()> {
     assert_eq!(files.len(), 1);
     assert!(dir.path().join("file.txt").exists());
 
-    Ok(())
-}
-
-#[test]
-fn test_confirm_token_from_html_basic() {
-    let html = r#"href="...&confirm=abc123&other=...""#;
-    let token = confirm_token_from_html(html);
-    assert_eq!(token, Some("abc123".to_string()));
-}
-
-#[test]
-fn test_confirm_token_from_html_filters_t() {
-    let html = r"confirm=t&other confirm=realtoken&x";
-    let token = confirm_token_from_html(html);
-    assert_eq!(token, Some("realtoken".to_string()));
-}
-
-#[test]
-fn test_confirm_token_from_html_none() {
-    assert!(confirm_token_from_html("no tokens here").is_none());
-}
-
-#[test]
-fn test_confirm_token_from_headers_empty() {
-    let headers = reqwest::header::HeaderMap::new();
-    assert!(confirm_token_from_headers(&headers).is_none());
-}
-
-#[test]
-fn test_confirm_token_from_headers_with_warning() -> eyre::Result<()> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.append(
-        reqwest::header::SET_COOKIE,
-        "download_warning_abc=mytoken; path=/".parse()?,
-    );
-    let token = confirm_token_from_headers(&headers);
-    assert_eq!(token, Some("mytoken".to_string()));
-    Ok(())
-}
-
-#[test]
-fn test_confirm_token_from_headers_ignores_other_cookies() -> eyre::Result<()> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.append(
-        reqwest::header::SET_COOKIE,
-        "other_cookie=value; path=/".parse()?,
-    );
-    assert!(confirm_token_from_headers(&headers).is_none());
     Ok(())
 }

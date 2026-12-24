@@ -3,12 +3,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use url::Url;
-
 use crate::client::{build_client, default_folder_user_agent, sanitize_filename};
 use crate::download::{DownloadOptions, NamedBy, download_named};
 use crate::error::{Error, Result};
-use crate::parse::{FolderChild, extract_resource_key, is_google_drive_url, parse_folder_page};
+use crate::parse::{FolderChild, is_google_drive_url, parse_folder_page, parse_url};
 use crate::types::{Options, resolve_url_or_id};
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
@@ -70,13 +68,12 @@ pub struct DriveFolder {
 impl DriveFolder {
     /// Opens a Google Drive folder URL with the default folder HTTP client.
     ///
-    /// This constructor extracts the final path segment as the root folder ID and retains the
-    /// optional `resourcekey` query parameter.
+    /// A link that does not tell files from folders, such as `open?id=ID`, counts as a folder here.
     /// No HTTP requests are made until a listing or download method is called.
     ///
     /// # Errors
     ///
-    /// Returns an error if the URL is invalid or the folder ID cannot be extracted.
+    /// Returns an error if the URL is not a Google Drive link.
     pub fn open(url: &str) -> Result<Self> {
         let client = build_client(None, true, default_folder_user_agent(), true)?;
         Self::open_with_client(url, client)
@@ -89,28 +86,15 @@ impl DriveFolder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the URL is invalid or the folder ID cannot be extracted.
+    /// Returns an error if the URL is not a Google Drive link.
     pub fn open_with_client(url: &str, client: reqwest::Client) -> Result<Self> {
-        let parsed =
-            Url::parse(url).map_err(|e| Error::InvalidInput(format!("invalid folder URL: {e}")))?;
-
-        let root_id = parsed
-            .path_segments()
-            .and_then(|mut s| s.next_back())
-            .map(std::string::ToString::to_string)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::InvalidInput(format!("cannot extract folder ID from URL: {url}"))
-            })?;
-
-        let resource_key = parsed
-            .query_pairs()
-            .find(|(k, _)| k.as_ref() == "resourcekey")
-            .map(|(_, v)| v.into_owned());
+        let link = parse_url(url).ok_or_else(|| {
+            Error::InvalidInput(format!("{url} is not a link to a Google Drive folder"))
+        })?;
 
         Ok(Self {
-            root_id,
-            resource_key,
+            root_id: link.id,
+            resource_key: link.resource_key,
             client,
             cache: tokio::sync::Mutex::new(HashMap::new()),
             options: Options::default(),
@@ -464,8 +448,6 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
 
     tokio::fs::create_dir_all(&root_dir).await?;
 
-    let resource_key = extract_resource_key(&url);
-
     let mut files: Vec<String> = Vec::new();
     for entry in &entries {
         let local_path = sanitized_local_path(&root_dir, &entry.path);
@@ -476,7 +458,7 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
         }
 
         let mut file_url = format!("https://drive.google.com/uc?id={}", entry.id);
-        if let Some(ref rk) = resource_key {
+        if let Some(ref rk) = folder.resource_key {
             file_url = format!("{file_url}&resourcekey={rk}");
         }
 

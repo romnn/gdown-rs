@@ -64,7 +64,7 @@ cargo install --locked --git https://github.com/romnn/gdown-rs gdown-cli
 ```bash
 gdown FILE_ID
 gdown "https://drive.google.com/uc?id=FILE_ID"
-gdown "https://drive.google.com/file/d/FILE_ID/view?usp=sharing" --fuzzy
+gdown "https://drive.google.com/file/d/FILE_ID/view?usp=sharing"
 ```
 
 ### Choose output path
@@ -93,8 +93,11 @@ gdown FILE_ID -O output.bin --continue
 
 ```bash
 gdown FOLDER_ID --folder -O ./out/
-gdown "https://drive.google.com/drive/folders/FOLDER_ID?usp=sharing" --folder -O ./out/
+gdown "https://drive.google.com/drive/folders/FOLDER_ID?usp=sharing" -O ./out/
 ```
+
+The link of a folder tells that it is one. A bare ID and an `open?id=` link do not, so they need
+`--folder`.
 
 ### Export Google Docs/Sheets/Slides
 

@@ -2,7 +2,6 @@
 
 use regex::Regex;
 use reqwest::Response;
-use reqwest::header::{HeaderMap, SET_COOKIE};
 use scraper::{Html, Selector};
 use std::sync::LazyLock;
 use url::Url;
@@ -20,135 +19,125 @@ static UC_EXPORT_RE: LazyLock<Regex> = lazy_regex!(r#"href="(/uc\?export=downloa
 static DOWNLOAD_URL_RE: LazyLock<Regex> = lazy_regex!(r#""downloadUrl":"([^"]+)""#);
 static ERROR_SUBCAPTION_RE: LazyLock<Regex> =
     lazy_regex!(r#"<p class="uc-error-subcaption">(.*)</p>"#);
-static TITLE_RE: LazyLock<Regex> = lazy_regex!(r"<title>(.+)</title>");
 static DRIVE_STRING_RE: LazyLock<Regex> = lazy_regex!(r"'((?:[^'\\]|\\.)*)'");
-
-fn is_action(action: &str, allowed: &[&str]) -> bool {
-    allowed.contains(&action)
-}
 
 /// Returns whether `url_str` is an absolute URL on a supported Google Drive host.
 ///
-/// Only the exact hosts `drive.google.com` and `docs.google.com` are recognized.
+/// Only the exact hosts `drive.google.com`, `docs.google.com` and `drive.usercontent.google.com`
+/// are recognized.
 #[must_use]
 pub fn is_google_drive_url(url_str: &str) -> bool {
-    if let Ok(parsed) = Url::parse(url_str)
-        && let Some(host) = parsed.host_str()
-    {
-        return host == "drive.google.com" || host == "docs.google.com";
-    }
-    false
-}
-
-/// Describes the Google Drive-specific parts recognized in a URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedUrl {
-    /// File ID extracted from one `id` query parameter or a supported URL path.
-    ///
-    /// This is [`None`] for invalid URLs, non-Google hosts, unsupported paths, or URLs with
-    /// multiple `id` query parameters.
-    pub file_id: Option<String>,
-    /// Indicates whether the parsed URL path ends in `/uc`.
-    pub is_download_link: bool,
-}
-
-/// Parses a URL for a Google Drive file ID and direct-download path.
-///
-/// Invalid and unsupported URLs return a value with no file ID instead of an error.
-#[must_use]
-pub fn parse_url(url_str: &str) -> ParsedUrl {
-    let Ok(parsed) = Url::parse(url_str) else {
-        return ParsedUrl {
-            file_id: None,
-            is_download_link: false,
-        };
-    };
-
-    let is_gdrive = is_google_drive_url(url_str);
-    let is_download_link = parsed.path().ends_with("/uc");
-
-    if !is_gdrive {
-        return ParsedUrl {
-            file_id: None,
-            is_download_link,
-        };
-    }
-
-    let mut id_iter = parsed
-        .query_pairs()
-        .filter(|(k, _)| k.as_ref() == "id")
-        .map(|(_, v)| v.into_owned());
-
-    let first_id = id_iter.next();
-    let second_id = id_iter.next();
-
-    let file_id = if second_id.is_some() {
-        None
-    } else if let Some(id) = first_id {
-        Some(id)
-    } else {
-        let segments: Vec<&str> = match parsed.path_segments() {
-            Some(s) => s.collect(),
-            None => Vec::new(),
-        };
-
-        match segments.as_slice() {
-            ["file", "d", fid, action, ..] if is_action(action, &["edit", "view"]) => {
-                Some((*fid).to_string())
-            }
-            ["file", "u", _user, "d", fid, action, ..] if is_action(action, &["edit", "view"]) => {
-                Some((*fid).to_string())
-            }
-            ["document", "d", fid, action, ..]
-                if is_action(action, &["edit", "htmlview", "view"]) =>
-            {
-                Some((*fid).to_string())
-            }
-            ["document", "u", _user, "d", fid, action, ..]
-                if is_action(action, &["edit", "htmlview", "view"]) =>
-            {
-                Some((*fid).to_string())
-            }
-            ["presentation", "d", fid, action, ..]
-                if is_action(action, &["edit", "htmlview", "view"]) =>
-            {
-                Some((*fid).to_string())
-            }
-            ["presentation", "u", _user, "d", fid, action, ..]
-                if is_action(action, &["edit", "htmlview", "view"]) =>
-            {
-                Some((*fid).to_string())
-            }
-            ["spreadsheets", "d", fid, action, ..]
-                if is_action(action, &["edit", "htmlview", "view"]) =>
-            {
-                Some((*fid).to_string())
-            }
-            ["spreadsheets", "u", _user, "d", fid, action, ..]
-                if is_action(action, &["edit", "htmlview", "view"]) =>
-            {
-                Some((*fid).to_string())
-            }
-            _ => None,
-        }
-    };
-
-    ParsedUrl {
-        file_id,
-        is_download_link,
-    }
-}
-
-/// Extracts the first decoded `resourcekey` query parameter from a URL.
-///
-/// Returns [`None`] when the URL is invalid or the parameter is absent.
-#[must_use]
-pub fn extract_resource_key(url: &str) -> Option<String> {
-    Url::parse(url).ok().and_then(|u| {
-        u.query_pairs()
-            .find(|(k, _)| k.as_ref() == "resourcekey")
-            .map(|(_, v)| v.into_owned())
+    Url::parse(url_str).is_ok_and(|url| {
+        matches!(
+            url.host_str(),
+            Some("drive.google.com" | "docs.google.com" | "drive.usercontent.google.com")
+        )
     })
+}
+
+/// A link to a file or folder on Google Drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveLink {
+    /// Google Drive identifier of the file or folder.
+    pub id: String,
+    /// Key that Google requires in addition to the ID of some older items.
+    pub resource_key: Option<String>,
+    /// Whether the link names a folder.
+    ///
+    /// A link such as `open?id=ID` does not tell, and counts as a link to a file.
+    pub is_folder: bool,
+}
+
+impl DriveLink {
+    /// Returns the address of one of the Google Drive pages that take an ID, such as `uc`.
+    pub(crate) fn url(&self, page: &str) -> String {
+        let url = format!("https://drive.google.com/{page}?id={}", self.id);
+        append_resource_key(url, self.resource_key.as_deref())
+    }
+}
+
+/// Parses a link to a file or folder on Google Drive.
+///
+/// Returns [`None`] for every other URL.
+/// That includes the links of Google Docs, Sheets and Slides that already serve an export, such as
+/// `export?format=pdf`.
+#[must_use]
+pub fn parse_url(url_str: &str) -> Option<DriveLink> {
+    if !is_google_drive_url(url_str) {
+        return None;
+    }
+    let url = Url::parse(url_str).ok()?;
+    let parameter = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+
+    let segments: Vec<&str> = url.path().trim_end_matches('/').split('/').collect();
+    let (id, is_folder) = match segments.as_slice() {
+        [.., "folders", id] => ((*id).to_string(), true),
+        [.., "folderview" | "embeddedfolderview"] => (parameter("id")?, true),
+        [.., "uc" | "open" | "download"] => (parameter("id")?, false),
+        [.., "d", id]
+        | [
+            ..,
+            "d",
+            id,
+            "edit" | "htmlview" | "mobilebasic" | "present" | "preview" | "view",
+        ] => ((*id).to_string(), false),
+        _ => return None,
+    };
+    if id.is_empty() {
+        return None;
+    }
+
+    Some(DriveLink {
+        id,
+        resource_key: parameter("resourcekey"),
+        is_folder,
+    })
+}
+
+/// Adds a resource key to a Google Drive URL that has none.
+pub(crate) fn append_resource_key(mut url: String, resource_key: Option<&str>) -> String {
+    if let Some(resource_key) = resource_key
+        && !url.contains("resourcekey=")
+    {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url = format!("{url}{separator}resourcekey={resource_key}");
+    }
+    url
+}
+
+/// A kind of document that Google Drive exports, because it is not stored as a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Document {
+    Text,
+    Spreadsheet,
+    Presentation,
+}
+
+impl Document {
+    /// Tells the kind of a document from the address of its page.
+    pub(crate) fn from_url(url: &Url) -> Option<Self> {
+        url.path_segments()?.find_map(|segment| match segment {
+            "document" => Some(Self::Text),
+            "spreadsheets" => Some(Self::Spreadsheet),
+            "presentation" => Some(Self::Presentation),
+            _ => None,
+        })
+    }
+
+    /// Returns the address that exports a document in `format`, or as an Office file by default.
+    pub(crate) fn export_url(self, id: &str, format: Option<&str>) -> String {
+        let (kind, office_format) = match self {
+            Self::Text => ("document", "docx"),
+            Self::Spreadsheet => ("spreadsheets", "xlsx"),
+            Self::Presentation => ("presentation", "pptx"),
+        };
+        let format = format.unwrap_or(office_format);
+        format!("https://docs.google.com/{kind}/d/{id}/export?format={format}")
+    }
 }
 
 /// Extracts a download URL from a Google Drive confirmation page.
@@ -267,75 +256,6 @@ pub fn filename_from_content_disposition(raw: &str) -> Option<String> {
     }
 
     None
-}
-
-/// Extracts a Google Drive confirmation token from `Set-Cookie` headers.
-///
-/// The first non-empty cookie whose name starts with `download_warning` is returned.
-#[must_use]
-pub fn confirm_token_from_headers(headers: &HeaderMap) -> Option<String> {
-    for value in &headers.get_all(SET_COOKIE) {
-        let Ok(cookie) = value.to_str() else {
-            continue;
-        };
-
-        if let Some((name, rest)) = cookie.split_once('=')
-            && name.starts_with("download_warning")
-        {
-            let token = rest.split(';').next().unwrap_or("").trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
-        }
-    }
-
-    None
-}
-
-/// Extracts a Google Drive confirmation token from HTML or embedded URLs.
-///
-/// The placeholder token `t` is discarded, and the longest remaining token is returned.
-#[must_use]
-pub fn confirm_token_from_html(html: &str) -> Option<String> {
-    let html = html.replace("&amp;", "&");
-    let needle = "confirm=";
-
-    let mut tokens: Vec<String> = Vec::new();
-    let mut search_start = 0usize;
-    while let Some(relative_pos) = html.get(search_start..).and_then(|s| s.find(needle)) {
-        let start = search_start
-            .saturating_add(relative_pos)
-            .saturating_add(needle.len());
-        let Some(rest) = html.get(start..) else {
-            break;
-        };
-        let end = rest
-            .find(|c: char| c == '&' || c == '"' || c == '\'' || c.is_whitespace())
-            .unwrap_or(rest.len());
-
-        let token = rest.get(..end).unwrap_or("").trim();
-        if !token.is_empty() {
-            tokens.push(token.to_string());
-        }
-
-        search_start = start;
-        if search_start >= html.len() {
-            break;
-        }
-    }
-
-    tokens.retain(|t| t != "t");
-    tokens.sort_by_key(std::string::String::len);
-    tokens.pop()
-}
-
-/// Extracts the text captured by the first recognized HTML `title` element.
-#[must_use]
-pub fn title_from_html(html: &str) -> Option<String> {
-    TITLE_RE
-        .captures(html)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_string())
 }
 
 /// A direct child entry parsed from a Google Drive folder page.
@@ -547,66 +467,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_url() {
-        let fid = "0B_NiLAzvehC9R2stRmQyM3ZiVjQ";
-
-        let cases = vec![
-            (
-                format!("https://drive.google.com/open?id={fid}"),
-                Some(fid),
-                false,
-            ),
-            (
-                format!("https://drive.google.com/uc?id={fid}"),
-                Some(fid),
-                true,
-            ),
-            (
-                format!("https://drive.google.com/file/d/{fid}/view?usp=sharing"),
-                Some(fid),
-                false,
-            ),
-            (
-                format!(
-                    "https://drive.google.com/a/jsk.imi.i.u-tokyo.ac.jp/uc?id={fid}&export=download"
-                ),
-                Some(fid),
-                true,
-            ),
-            (
-                format!("https://docs.google.com/document/d/{fid}/edit"),
-                Some(fid),
-                false,
-            ),
-            (
-                format!("https://docs.google.com/spreadsheets/d/{fid}/view"),
-                Some(fid),
-                false,
-            ),
-            (
-                format!("https://docs.google.com/presentation/d/{fid}/view"),
-                Some(fid),
-                false,
-            ),
-            (
-                format!("https://drive.google.com/file/u/0/d/{fid}/view"),
-                Some(fid),
-                false,
-            ),
-            ("https://example.com/somefile.zip".to_string(), None, false),
-        ];
-
-        for (url, expected_id, expected_dl) in cases {
-            let result = parse_url(&url);
+    fn test_parse_url_file_links() {
+        for url in [
+            "https://drive.google.com/uc?id=FILE_ID",
+            "https://drive.google.com/open?id=FILE_ID",
+            "https://drive.google.com/a/school.example/uc?id=FILE_ID&export=download",
+            "https://drive.usercontent.google.com/download?id=FILE_ID&export=download",
+            "https://drive.google.com/file/d/FILE_ID",
+            "https://drive.google.com/file/d/FILE_ID/",
+            "https://drive.google.com/file/d/FILE_ID/view?usp=sharing",
+            "https://drive.google.com/file/d/FILE_ID/preview",
+            "https://drive.google.com/file/u/0/d/FILE_ID/view",
+            "https://docs.google.com/document/d/FILE_ID/edit#heading=h.1",
+            "https://docs.google.com/spreadsheets/d/FILE_ID/htmlview",
+            "https://docs.google.com/presentation/u/1/d/FILE_ID/view",
+            "https://docs.google.com/presentation/d/FILE_ID/present?slide=id.p",
+        ] {
             assert_eq!(
-                result.file_id.as_deref(),
-                expected_id,
-                "file_id mismatch for {url}"
+                parse_url(url),
+                Some(DriveLink {
+                    id: "FILE_ID".to_string(),
+                    resource_key: None,
+                    is_folder: false,
+                }),
+                "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_url_folder_links() {
+        for url in [
+            "https://drive.google.com/drive/folders/FOLDER_ID?resourcekey=KEY",
+            "https://drive.google.com/drive/u/0/folders/FOLDER_ID?usp=sharing&resourcekey=KEY",
+            "https://drive.google.com/embeddedfolderview?id=FOLDER_ID&resourcekey=KEY#list",
+        ] {
             assert_eq!(
-                result.is_download_link, expected_dl,
-                "is_download_link mismatch for {url}"
+                parse_url(url),
+                Some(DriveLink {
+                    id: "FOLDER_ID".to_string(),
+                    resource_key: Some("KEY".to_string()),
+                    is_folder: true,
+                }),
+                "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_url_other_links() {
+        for url in [
+            "https://files.example/uc?id=FILE_ID",
+            // Google serves more than files from Drive below this domain.
+            "https://lh3.googleusercontent.com/d/FILE_ID=w1000",
+            "https://drive.google.com/drive/my-drive",
+            "https://drive.google.com/uc?id=",
+            // These serve an export and lose their format when only the ID is used.
+            "https://docs.google.com/document/d/FILE_ID/export?format=pdf",
+            "https://docs.google.com/spreadsheets/d/e/PUBLISHED_ID/pub?output=csv",
+        ] {
+            assert_eq!(parse_url(url), None, "{url}");
         }
     }
 
@@ -668,26 +588,6 @@ mod tests {
         assert!(url.contains("id=FILEID"));
         assert!(url.contains("confirm=t"));
         assert!(url.contains("uuid=abc-123"));
-    }
-
-    #[test]
-    fn test_confirm_token_from_html_basic() {
-        let html = r#"href="...&confirm=abc123&other=...""#;
-        let token = confirm_token_from_html(html);
-        assert_eq!(token, Some("abc123".to_string()));
-    }
-
-    #[test]
-    fn test_confirm_token_from_html_filters_t() {
-        let html = r"confirm=t&other confirm=realtoken&x";
-        let token = confirm_token_from_html(html);
-        assert_eq!(token, Some("realtoken".to_string()));
-    }
-
-    #[test]
-    fn test_confirm_token_from_html_none() {
-        let html = "no tokens here";
-        assert!(confirm_token_from_html(html).is_none());
     }
 
     #[test]
@@ -765,15 +665,6 @@ mod tests {
                 "tux.jpg",
             ]
         );
-    }
-
-    #[test]
-    fn test_extract_resource_key() {
-        let url = "https://drive.google.com/drive/folders/abc?resourcekey=xyz";
-        assert_eq!(extract_resource_key(url), Some("xyz".to_string()));
-
-        let url = "https://drive.google.com/drive/folders/abc";
-        assert_eq!(extract_resource_key(url), None);
     }
 
     #[test]

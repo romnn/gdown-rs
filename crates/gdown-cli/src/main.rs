@@ -7,7 +7,7 @@ use clap::Parser;
 use gdown::download_folder::DownloadFolderOptions;
 use gdown::progress::IndicatifProgress;
 use gdown::types::Options;
-use gdown::{DownloadOptions, download};
+use gdown::{DownloadOptions, download, parse_url};
 use tracing_subscriber::EnvFilter;
 
 fn parse_file_size(s: &str) -> Result<f64, String> {
@@ -64,10 +64,6 @@ struct Cli {
     #[arg(short, long)]
     quiet: bool,
 
-    /// Extracts a file ID from a non-direct Google Drive URL.
-    #[arg(long)]
-    fuzzy: bool,
-
     /// Routes downloads through a proxy such as `http://host:port`.
     #[arg(long)]
     proxy: Option<String>,
@@ -88,7 +84,9 @@ struct Cli {
     #[arg(short = 'c', long = "continue")]
     resume: bool,
 
-    /// Downloads an entire folder instead of a single file.
+    /// Takes the ID for that of a folder.
+    ///
+    /// The link of a folder downloads the folder without this flag.
     #[arg(long)]
     folder: bool,
 
@@ -137,7 +135,7 @@ impl Cli {
     name = "gdown",
     level = "info",
     skip(cli),
-    fields(folder = cli.folder, quiet = cli.quiet, fuzzy = cli.fuzzy, resume = cli.resume)
+    fields(folder = cli.folder, quiet = cli.quiet, resume = cli.resume)
 )]
 async fn run(cli: Cli) -> i32 {
     let (url, id) = if cli.url_or_id.starts_with("http://") || cli.url_or_id.starts_with("https://")
@@ -149,7 +147,11 @@ async fn run(cli: Cli) -> i32 {
 
     tracing::info!(url = ?url, id = ?id, "starting");
 
-    let result = if cli.folder {
+    let is_folder_link = url
+        .as_deref()
+        .and_then(parse_url)
+        .is_some_and(|link| link.is_folder);
+    let result = if cli.folder || is_folder_link {
         let opts = DownloadFolderOptions {
             url,
             id,
@@ -162,7 +164,6 @@ async fn run(cli: Cli) -> i32 {
             url,
             id,
             options: cli.options(),
-            fuzzy: cli.fuzzy,
             format: cli.format,
         };
         download(&opts).await.map(|_| ())
