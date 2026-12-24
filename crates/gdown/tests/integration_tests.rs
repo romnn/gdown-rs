@@ -5,7 +5,7 @@ use std::path::Path;
 
 use gdown::download_folder::DownloadFolderOptions;
 use gdown::error::Error;
-use gdown::parse::{parse_folder_page, url_from_gdrive_confirmation};
+use gdown::parse::url_from_gdrive_confirmation;
 use gdown::{DownloadOptions, download, is_google_drive_url};
 
 #[test]
@@ -112,38 +112,6 @@ async fn test_download_folder_both_url_and_id_is_error() {
     };
     let result = gdown::download_folder(&opts).await;
     assert!(result.is_err());
-}
-
-#[test]
-fn test_parse_folder_page() -> eyre::Result<()> {
-    let html_path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/folder-page-sample.html"
-    );
-    let content = std::fs::read_to_string(html_path)?;
-    let folder_url = "https://drive.google.com/drive/folders/1KpLl_1tcK0eeehzN980zbG-3M2nhbVks";
-
-    let parsed = parse_folder_page(folder_url, &content)?;
-
-    assert_eq!(parsed.folder_id, "1KpLl_1tcK0eeehzN980zbG-3M2nhbVks");
-    assert_eq!(parsed.folder_name, "gdown_folder_test");
-    assert_eq!(parsed.children.len(), 5);
-
-    let ids: Vec<&str> = parsed.children.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec![
-            // spellcheck:ignore-start
-            "1aMZqPaU03E7XOQNXtjSCdguRHBaIQ82m",
-            "1hVAxfM7_doToqQ24eVd65cgiaoLi0TtO",
-            "1Z2VYnXb01h-3uvEptoQ48Fo__eAn0wc1",
-            "14xzOzvKjP0at07jfonV7qVrTKoctFijz",
-            "1wlapSEt6N9Ayf7fzCTOkra_4GIg-cqeD",
-            // spellcheck:ignore-end
-        ]
-    );
-
-    Ok(())
 }
 
 #[test]

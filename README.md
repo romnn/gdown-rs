@@ -36,8 +36,9 @@ The main goal is the same as upstream: download files (and folders) from Google 
 
 - **Google Drive folders**
   - Accepts folder IDs and folder URLs.
-  - Recursively downloads the folder tree.
-  - Matches upstream’s “max 50 entries” behavior unless `--remaining-ok` is passed.
+  - Recursively downloads the folder tree, with any number of files.
+  - Exports Google Docs/Sheets/Slides under a name with the extension of their format.
+  - Goes on after a file that cannot be downloaded, and names it at the end.
 
 - **Streaming by default**
   - File bodies are streamed to disk (or stdout) using a fixed-size buffer.
@@ -97,7 +98,8 @@ gdown "https://drive.google.com/drive/folders/FOLDER_ID?usp=sharing" -O ./out/
 ```
 
 The link of a folder tells that it is one. A bare ID and an `open?id=` link do not, so they need
-`--folder`.
+`--folder`. Entries of a folder that have the same name go into directories that are named after
+their Google Drive ID.
 
 ### Export Google Docs/Sheets/Slides
 
@@ -105,6 +107,7 @@ The link of a folder tells that it is one. A bare ID and an `open?id=` link do n
 gdown DOC_ID --format pdf
 gdown SHEET_ID --format xlsx
 gdown SLIDES_ID --format pdf
+gdown FOLDER_ID --folder --format pdf
 ```
 
 ### Proxy / TLS / speed limiting
@@ -192,7 +195,6 @@ task lint:fc
 ## Notes / differences from upstream
 
 - This port aims to match upstream behavior closely, but it is not a byte-for-byte reimplementation.
-- Folder listings follow upstream’s pragmatic limitation (50 items per folder page) unless overridden with `--remaining-ok`.
 
 ## License
 

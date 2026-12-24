@@ -49,6 +49,8 @@ pub struct Options {
     pub user_agent: Option<String>,
     /// Reuses partial downloads and skips completed files when `true`.
     pub resume: bool,
+    /// Overrides the default export format for Google Docs, Sheets, or Slides.
+    pub format: Option<String>,
     /// Receives progress updates for transferred response bodies when present.
     pub progress: Option<Arc<dyn Progress>>,
 }
@@ -64,6 +66,7 @@ impl std::fmt::Debug for Options {
             .field("verify", &self.verify)
             .field("user_agent", &self.user_agent)
             .field("resume", &self.resume)
+            .field("format", &self.format)
             .field("progress", &self.progress.as_ref().map(|_| "..."))
             .finish()
     }
@@ -80,6 +83,7 @@ impl Default for Options {
             verify: true,
             user_agent: None,
             resume: false,
+            format: None,
             progress: None,
         }
     }

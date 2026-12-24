@@ -42,10 +42,8 @@ pub mod progress;
 pub mod types;
 
 pub use download::{DownloadOptions, download};
-pub use download_folder::{
-    DirEntry, DownloadFolderOptions, DriveFolder, FlatEntry, download_folder,
-};
-pub use error::{Error, Result};
+pub use download_folder::{DownloadFolderOptions, DriveFolder, FlatEntry, download_folder};
+pub use error::{Error, FailedDownload, Result};
 pub use extract::extractall;
-pub use parse::{DriveLink, is_google_drive_url, parse_url};
+pub use parse::{DirEntry, DriveLink, is_google_drive_url, parse_url};
 pub use types::{Options, Progress};

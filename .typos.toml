@@ -1,9 +1,5 @@
 [files]
 ignore-files = true
-extend-exclude = [
-  # This captured Google Drive page is preserved verbatim as parser test data.
-  "crates/gdown/tests/data/folder-page-sample.html",
-]
 
 [default]
 extend-ignore-re = [

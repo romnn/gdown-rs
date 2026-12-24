@@ -2,7 +2,7 @@
 
 use regex::Regex;
 use reqwest::Response;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use std::sync::LazyLock;
 use url::Url;
 
@@ -15,11 +15,20 @@ macro_rules! lazy_regex {
     };
 }
 
+macro_rules! lazy_selector {
+    ($selector:expr) => {
+        LazyLock::new(|| Selector::parse($selector).expect("valid selector literal"))
+    };
+}
+
 static UC_EXPORT_RE: LazyLock<Regex> = lazy_regex!(r#"href="(/uc\?export=download[^"]+)""#);
 static DOWNLOAD_URL_RE: LazyLock<Regex> = lazy_regex!(r#""downloadUrl":"([^"]+)""#);
 static ERROR_SUBCAPTION_RE: LazyLock<Regex> =
     lazy_regex!(r#"<p class="uc-error-subcaption">(.*)</p>"#);
-static DRIVE_STRING_RE: LazyLock<Regex> = lazy_regex!(r"'((?:[^'\\]|\\.)*)'");
+static FOLDER_LISTING: LazyLock<Selector> = lazy_selector!(".flip-entries");
+static FOLDER_ENTRY: LazyLock<Selector> = lazy_selector!(".flip-entry");
+static FOLDER_ENTRY_NAME: LazyLock<Selector> = lazy_selector!(".flip-entry-title");
+static LINK: LazyLock<Selector> = lazy_selector!("a[href]");
 
 /// Returns whether `url_str` is an absolute URL on a supported Google Drive host.
 ///
@@ -128,14 +137,23 @@ impl Document {
         })
     }
 
+    /// Returns the Office format that a document is exported in by default.
+    pub(crate) fn office_format(self) -> &'static str {
+        match self {
+            Self::Text => "docx",
+            Self::Spreadsheet => "xlsx",
+            Self::Presentation => "pptx",
+        }
+    }
+
     /// Returns the address that exports a document in `format`, or as an Office file by default.
     pub(crate) fn export_url(self, id: &str, format: Option<&str>) -> String {
-        let (kind, office_format) = match self {
-            Self::Text => ("document", "docx"),
-            Self::Spreadsheet => ("spreadsheets", "xlsx"),
-            Self::Presentation => ("presentation", "pptx"),
+        let kind = match self {
+            Self::Text => "document",
+            Self::Spreadsheet => "spreadsheets",
+            Self::Presentation => "presentation",
         };
-        let format = format.unwrap_or(office_format);
+        let format = format.unwrap_or(self.office_format());
         format!("https://docs.google.com/{kind}/d/{id}/export?format={format}")
     }
 }
@@ -258,213 +276,55 @@ pub fn filename_from_content_disposition(raw: &str) -> Option<String> {
     None
 }
 
-/// A direct child entry parsed from a Google Drive folder page.
-#[derive(Debug, Clone)]
-pub struct FolderChild {
-    /// Google Drive identifier of the child entry.
-    pub id: String,
-    /// Display name of the child entry.
+/// An entry in a Google Drive folder listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Display name reported by Google Drive.
     pub name: String,
-    /// MIME type reported for the child entry.
-    pub mime_type: String,
+    /// Link that lists or downloads the entry.
+    pub link: DriveLink,
+    /// Set for a document that has to be exported, and for a stored Office file.
+    pub(crate) document: Option<Document>,
 }
 
-/// Metadata and direct children parsed from a Google Drive folder page.
-#[derive(Debug, Clone)]
-pub struct ParsedFolderPage {
-    /// Folder ID extracted from the requested URL.
-    pub folder_id: String,
-    /// Folder display name extracted from the page title.
-    pub folder_name: String,
-    /// Well-formed direct child entries found in the embedded metadata.
-    pub children: Vec<FolderChild>,
+/// Parses the direct children of a folder from its `embeddedfolderview` page.
+///
+/// Returns [`None`] when the page is no folder listing, such as the sign-in page that stands in
+/// for a private folder, or when an entry cannot be read.
+#[must_use]
+pub fn parse_folder_page(page: &str) -> Option<Vec<DirEntry>> {
+    let page = Html::parse_document(page);
+    // The listing of an empty folder has this element too.
+    let listing = page.select(&FOLDER_LISTING).next()?;
+    listing
+        .select(&FOLDER_ENTRY)
+        .map(parse_folder_entry)
+        .collect()
 }
 
-/// Parses folder metadata and direct children from a Google Drive folder page.
-///
-/// Embedded entries missing an ID, name, or MIME type are skipped.
-///
-/// # Errors
-///
-/// Returns an error if the page does not contain expected Google Drive
-/// folder metadata, or if the metadata cannot be parsed.
-pub fn parse_folder_page(url: &str, content: &str) -> Result<ParsedFolderPage> {
-    let document = Html::parse_document(content);
-
-    let encoded_data = extract_drive_ivd(&document)?;
-    let decoded = decode_unicode_escapes(&encoded_data);
-    let folder_arr: serde_json::Value = serde_json::from_str(&decoded)?;
-
-    let folder_contents: Vec<serde_json::Value> = folder_arr
-        .get(0)
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let title_selector =
-        Selector::parse("title").map_err(|e| Error::Parse(format!("invalid selector: {e}")))?;
-    let title_text = document
-        .select(&title_selector)
-        .next()
-        .map(|t| t.text().collect::<String>())
-        .unwrap_or_default();
-
-    let sep = "\u{00a0}-\u{00a0}";
-    let folder_name = if let Some(pos) = title_text.rfind(sep) {
-        title_text[..pos].to_string()
-    } else if let Some(pos) = title_text.rfind(" - ") {
-        title_text[..pos].to_string()
-    } else {
-        return Err(Error::Parse(format!(
-            "folder name cannot be extracted from: {title_text}"
-        )));
-    };
-
-    let folder_id = Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|mut s| s.next_back())
-                .map(std::string::ToString::to_string)
+fn parse_folder_entry(entry: ElementRef) -> Option<DirEntry> {
+    let name = entry.select(&FOLDER_ENTRY_NAME).next()?;
+    let url = entry.select(&LINK).next()?.attr("href")?;
+    // Some files open in another Google service, whose links do not tell their ID.
+    let link = parse_url(url).or_else(|| {
+        Some(DriveLink {
+            id: entry.attr("id")?.strip_prefix("entry-")?.to_string(),
+            resource_key: None,
+            is_folder: false,
         })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            url.rsplit('/')
-                .next()
-                .and_then(|s| s.split('?').next())
-                .unwrap_or("")
-                .to_string()
-        });
+    })?;
 
-    let mut children = Vec::new();
-    for entry in &folder_contents {
-        if let Some(arr) = entry.as_array() {
-            let child_id = arr.first().and_then(|v| v.as_str());
-            let child_name = arr.get(2).and_then(|v| v.as_str());
-            let child_type = arr.get(3).and_then(|v| v.as_str());
-
-            if let (Some(id), Some(name), Some(mime)) = (child_id, child_name, child_type) {
-                children.push(FolderChild {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    mime_type: mime.to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(ParsedFolderPage {
-        folder_id,
-        folder_name,
-        children,
+    Some(DirEntry {
+        name: name.text().collect(),
+        link,
+        document: Url::parse(url).ok().as_ref().and_then(Document::from_url),
     })
-}
-
-fn extract_drive_ivd(document: &Html) -> Result<String> {
-    let script_selector =
-        Selector::parse("script").map_err(|e| Error::Parse(format!("invalid selector: {e}")))?;
-
-    for script in document.select(&script_selector) {
-        let inner_html = script.inner_html();
-        if !inner_html.contains("_DRIVE_ivd") {
-            continue;
-        }
-
-        let strings: Vec<String> = DRIVE_STRING_RE
-            .captures_iter(&inner_html)
-            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-            .collect();
-
-        for (idx, s) in strings.iter().enumerate() {
-            if s != "_DRIVE_ivd" {
-                continue;
-            }
-
-            for candidate in strings.iter().skip(idx.saturating_add(1)) {
-                let decoded = decode_unicode_escapes(candidate);
-                let parsed: serde_json::Value = match serde_json::from_str(&decoded) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-
-                if parsed.get(0).and_then(|v| v.as_array()).is_some() {
-                    return Ok(candidate.clone());
-                }
-            }
-        }
-    }
-
-    Err(Error::Parse(
-        "Cannot retrieve the folder information from the link. \
-         You may need to change the permission to \
-         'Anyone with the link', or have had many accesses."
-            .to_string(),
-    ))
-}
-
-fn decode_unicode_escapes(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut chars = s.chars();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('x') => {
-                    let mut hex = String::new();
-                    if let Some(h1) = chars.next() {
-                        hex.push(h1);
-                    }
-                    if let Some(h2) = chars.next() {
-                        hex.push(h2);
-                    }
-                    if let Ok(code) = u8::from_str_radix(&hex, 16) {
-                        result.push(code as char);
-                    } else {
-                        result.push('\\');
-                        result.push('x');
-                        result.push_str(&hex);
-                    }
-                }
-                Some('u') => {
-                    let mut hex = String::new();
-                    for _ in 0..4 {
-                        if let Some(h) = chars.next() {
-                            hex.push(h);
-                        }
-                    }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(c) = char::from_u32(code) {
-                            result.push(c);
-                        }
-                    } else {
-                        result.push('\\');
-                        result.push('u');
-                        result.push_str(&hex);
-                    }
-                }
-                Some('n') => result.push('\n'),
-                Some('r') => result.push('\r'),
-                Some('t') => result.push('\t'),
-                Some('\\') | None => result.push('\\'),
-                Some('\'') => result.push('\''),
-                Some('"') => result.push('"'),
-                Some('/') => result.push('/'),
-                Some(other) => {
-                    result.push('\\');
-                    result.push(other);
-                }
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-
-    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     #[test]
     fn test_parse_url_file_links() {
@@ -591,79 +451,86 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_unicode_escapes_hex() {
-        assert_eq!(decode_unicode_escapes(r"\x5b\x5d"), "[]");
-        assert_eq!(decode_unicode_escapes(r"\x22hello\x22"), r#""hello""#);
-    }
-
-    #[test]
-    fn test_decode_unicode_escapes_unicode() {
-        assert_eq!(decode_unicode_escapes(r"\u0041"), "A");
-        assert_eq!(decode_unicode_escapes(r"\u00e9"), "é");
-    }
-
-    #[test]
-    fn test_decode_unicode_escapes_special() {
-        assert_eq!(decode_unicode_escapes(r"\n"), "\n");
-        assert_eq!(decode_unicode_escapes(r"\r"), "\r");
-        assert_eq!(decode_unicode_escapes(r"\t"), "\t");
-        assert_eq!(decode_unicode_escapes(r"\\"), r"\");
-        assert_eq!(decode_unicode_escapes(r"\'"), "'");
-        assert_eq!(decode_unicode_escapes(r#"\""#), r#"""#);
-        assert_eq!(decode_unicode_escapes(r"\/"), "/");
-    }
-
-    #[test]
-    fn test_decode_unicode_escapes_passthrough() {
-        assert_eq!(decode_unicode_escapes("plain text"), "plain text");
-        assert_eq!(decode_unicode_escapes(r"\z"), r"\z");
-    }
-
-    #[test]
-    fn test_decode_unicode_escapes_malformed() {
-        assert_eq!(decode_unicode_escapes(r"\xZZ"), r"\xZZ");
-        assert_eq!(decode_unicode_escapes(r"\uZZZZ"), r"\uZZZZ");
-    }
-
-    #[test]
     fn test_parse_folder_page() {
-        let html_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/folder-page-sample.html"
-        );
-        let content = std::fs::read_to_string(html_path).unwrap();
-        let folder_url = "https://drive.google.com/drive/folders/1KpLl_1tcK0eeehzN980zbG-3M2nhbVks";
+        let page = indoc! {r#"
+            <title>shared</title>
+            <div class="flip-entries">
+              <div class="flip-entry" id="entry-FOLDER_ID" tabindex="0" role="link">
+                <div class="flip-entry-info">
+                  <a href="https://drive.google.com/drive/folders/FOLDER_ID" target="_blank">
+                    <div class="flip-entry-title">Q1/Q2</div>
+                  </a>
+                </div>
+                <div class="flip-entry-last-modified"><div>10/29/20</div></div>
+              </div>
+              <div class="flip-entry" id="entry-FILE_ID">
+                <a href="https://drive.google.com/file/d/FILE_ID/view?usp=drive_web&amp;resourcekey=KEY">
+                  <div class="flip-entry-title">this &amp; that.txt</div>
+                </a>
+              </div>
+              <div class="flip-entry" id="entry-SHEET_ID">
+                <a href="https://docs.google.com/spreadsheets/d/SHEET_ID/edit?usp=drive_web">
+                  <div class="flip-entry-title">Budget</div>
+                </a>
+              </div>
+              <div class="flip-entry" id="entry-NOTEBOOK_ID">
+                <a href="https://notebooks.example/drive/NOTEBOOK_ID">
+                  <div class="flip-entry-title">analysis.ipynb</div>
+                </a>
+              </div>
+            </div>
+        "#};
+        let link = |id: &str| DriveLink {
+            id: id.to_string(),
+            resource_key: None,
+            is_folder: false,
+        };
 
-        let parsed = parse_folder_page(folder_url, &content).unwrap();
-
-        assert_eq!(parsed.folder_id, "1KpLl_1tcK0eeehzN980zbG-3M2nhbVks");
-        assert_eq!(parsed.folder_name, "gdown_folder_test");
-        assert_eq!(parsed.children.len(), 5);
-
-        let ids: Vec<&str> = parsed.children.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
-            ids,
-            vec![
-                // spellcheck:ignore-start
-                "1aMZqPaU03E7XOQNXtjSCdguRHBaIQ82m",
-                "1hVAxfM7_doToqQ24eVd65cgiaoLi0TtO",
-                "1Z2VYnXb01h-3uvEptoQ48Fo__eAn0wc1",
-                "14xzOzvKjP0at07jfonV7qVrTKoctFijz",
-                "1wlapSEt6N9Ayf7fzCTOkra_4GIg-cqeD",
-                // spellcheck:ignore-end
-            ]
+            parse_folder_page(page),
+            Some(vec![
+                DirEntry {
+                    name: "Q1/Q2".to_string(),
+                    link: DriveLink {
+                        is_folder: true,
+                        ..link("FOLDER_ID")
+                    },
+                    document: None,
+                },
+                DirEntry {
+                    name: "this & that.txt".to_string(),
+                    link: DriveLink {
+                        resource_key: Some("KEY".to_string()),
+                        ..link("FILE_ID")
+                    },
+                    document: None,
+                },
+                DirEntry {
+                    name: "Budget".to_string(),
+                    link: link("SHEET_ID"),
+                    document: Some(Document::Spreadsheet),
+                },
+                DirEntry {
+                    name: "analysis.ipynb".to_string(),
+                    link: link("NOTEBOOK_ID"),
+                    document: None,
+                },
+            ])
         );
+    }
 
-        let names: Vec<&str> = parsed.children.iter().map(|c| c.name.as_str()).collect();
+    #[test]
+    fn test_parse_folder_page_without_entries() {
         assert_eq!(
-            names,
-            vec![
-                "directory-0",
-                "directory-1",
-                "fractal.jpg",
-                "this is a file.txt",
-                "tux.jpg",
-            ]
+            parse_folder_page(r#"<div class="flip-entries"></div>"#),
+            Some(Vec::new())
+        );
+        assert_eq!(parse_folder_page("<title>Sign in</title>"), None);
+        assert_eq!(
+            parse_folder_page(
+                r#"<div class="flip-entries"><div class="flip-entry">unknown</div></div>"#
+            ),
+            None
         );
     }
 

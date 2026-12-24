@@ -1,45 +1,14 @@
 //! Lists, resolves, and downloads shared Google Drive folders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::client::{build_client, default_folder_user_agent, sanitize_filename};
 use crate::download::{DownloadOptions, NamedBy, download_named};
-use crate::error::{Error, Result};
-use crate::parse::{FolderChild, is_google_drive_url, parse_folder_page, parse_url};
+use crate::error::{Error, FailedDownload, Result};
+use crate::parse::{DirEntry, DriveLink, parse_folder_page, parse_url};
 use crate::types::{Options, resolve_url_or_id};
-
-const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
-const MAX_FILES: usize = 50;
-
-/// An entry in a Google Drive folder listing.
-#[derive(Debug, Clone)]
-pub struct DirEntry {
-    /// Google Drive identifier used for follow-up listings or downloads.
-    pub id: String,
-    /// Display name reported by Google Drive.
-    pub name: String,
-    /// MIME type reported by Google Drive.
-    pub mime_type: String,
-}
-
-impl DirEntry {
-    /// Returns whether this entry represents a Google Drive folder.
-    #[must_use]
-    pub fn is_folder(&self) -> bool {
-        self.mime_type == FOLDER_MIME
-    }
-}
-
-impl From<FolderChild> for DirEntry {
-    fn from(c: FolderChild) -> Self {
-        Self {
-            id: c.id,
-            name: c.name,
-            mime_type: c.mime_type,
-        }
-    }
-}
 
 /// A flat entry with full relative path, for recursive listings.
 #[derive(Debug, Clone)]
@@ -52,13 +21,18 @@ pub struct FlatEntry {
     pub is_folder: bool,
 }
 
+/// A listed entry and the path that it is downloaded to.
+struct LocalEntry {
+    entry: DirEntry,
+    path: PathBuf,
+}
+
 /// Lazily lists and downloads content from a shared Google Drive folder.
 ///
 /// [`DriveFolder::open`] creates the handle without making an HTTP request.
 /// Directory listings are fetched one level at a time and cached by folder ID for reuse.
 pub struct DriveFolder {
-    root_id: String,
-    resource_key: Option<String>,
+    root: DriveLink,
     client: reqwest::Client,
     cache: tokio::sync::Mutex<HashMap<String, Vec<DirEntry>>>,
     /// Options applied to every file downloaded through this handle.
@@ -88,13 +62,12 @@ impl DriveFolder {
     ///
     /// Returns an error if the URL is not a Google Drive link.
     pub fn open_with_client(url: &str, client: reqwest::Client) -> Result<Self> {
-        let link = parse_url(url).ok_or_else(|| {
+        let root = parse_url(url).ok_or_else(|| {
             Error::InvalidInput(format!("{url} is not a link to a Google Drive folder"))
         })?;
 
         Ok(Self {
-            root_id: link.id,
-            resource_key: link.resource_key,
+            root,
             client,
             cache: tokio::sync::Mutex::new(HashMap::new()),
             options: Options::default(),
@@ -108,26 +81,26 @@ impl DriveFolder {
         self
     }
 
-    /// Lists the direct children of a folder ID.
+    /// Lists the direct children of a folder.
     ///
     /// Successful results are cached and later calls return a cloned snapshot.
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the response cannot be parsed.
-    pub async fn list(&self, folder_id: &str) -> Result<Vec<DirEntry>> {
+    /// Returns an error if the HTTP request fails or Google Drive does not answer with a listing.
+    pub async fn list(&self, folder: &DriveLink) -> Result<Vec<DirEntry>> {
         {
             let cache = self.cache.lock().await;
-            if let Some(entries) = cache.get(folder_id) {
+            if let Some(entries) = cache.get(&folder.id) {
                 return Ok(entries.clone());
             }
         }
 
-        let entries = self.fetch_children(folder_id).await?;
+        let entries = self.fetch_children(folder).await?;
         self.cache
             .lock()
             .await
-            .insert(folder_id.to_string(), entries.clone());
+            .insert(folder.id.clone(), entries.clone());
         Ok(entries)
     }
 
@@ -137,7 +110,7 @@ impl DriveFolder {
     ///
     /// Returns an error if the HTTP request fails or the response cannot be parsed.
     pub async fn list_root(&self) -> Result<Vec<DirEntry>> {
-        self.list(&self.root_id).await
+        self.list(&self.root).await
     }
 
     /// Resolves a `/`-separated path relative to the opened root.
@@ -153,10 +126,10 @@ impl DriveFolder {
             return Err(Error::InvalidInput("empty path".to_string()));
         }
 
-        let mut current_folder_id = self.root_id.clone();
+        let mut current_folder = self.root.clone();
 
         for (i, component) in components.iter().enumerate() {
-            let children = self.list(&current_folder_id).await?;
+            let children = self.list(&current_folder).await?;
             let child = children
                 .iter()
                 .find(|c| c.name == *component)
@@ -172,12 +145,12 @@ impl DriveFolder {
                 return Ok(child);
             }
 
-            if !child.is_folder() {
+            if !child.link.is_folder {
                 return Err(Error::Parse(format!(
                     "{component} is not a folder (in path {path})"
                 )));
             }
-            current_folder_id = child.id;
+            current_folder = child.link;
         }
 
         Err(Error::Parse(format!("unexpected end of path: {path}")))
@@ -193,10 +166,10 @@ impl DriveFolder {
     /// Returns an error if any folder page cannot be fetched or parsed.
     pub async fn list_recursive(&self) -> Result<Vec<FlatEntry>> {
         let mut result = Vec::new();
-        let mut stack: Vec<(String, String)> = vec![(self.root_id.clone(), String::new())];
+        let mut stack = vec![(self.root.clone(), String::new())];
 
-        while let Some((folder_id, prefix)) = stack.pop() {
-            let children = self.list(&folder_id).await?;
+        while let Some((folder, prefix)) = stack.pop() {
+            let children = self.list(&folder).await?;
             for child in children {
                 let path = if prefix.is_empty() {
                     child.name.clone()
@@ -204,15 +177,14 @@ impl DriveFolder {
                     format!("{prefix}/{}", child.name)
                 };
 
-                let is_folder = child.is_folder();
                 result.push(FlatEntry {
-                    id: child.id.clone(),
+                    id: child.link.id.clone(),
                     path: path.clone(),
-                    is_folder,
+                    is_folder: child.link.is_folder,
                 });
 
-                if is_folder {
-                    stack.push((child.id, path));
+                if child.link.is_folder {
+                    stack.push((child.link, path));
                 }
             }
         }
@@ -227,7 +199,11 @@ impl DriveFolder {
     /// Returns an error if the path cannot be resolved or the download fails.
     pub async fn download(&self, remote_path: &str, output: &Path) -> Result<()> {
         let entry = self.resolve(remote_path).await?;
-        self.download_by_id(&entry.id, output).await
+        // Only documents have a format to choose, and other files keep theirs.
+        let format = entry.document.and(self.options.format.clone());
+        self.download_url(entry.link.url("uc"), format, output, NamedBy::Caller)
+            .await?;
+        Ok(())
     }
 
     /// Downloads a file by its Google Drive file ID.
@@ -238,27 +214,49 @@ impl DriveFolder {
     ///
     /// Returns an error if the download fails.
     pub async fn download_by_id(&self, id: &str, output: &Path) -> Result<()> {
-        self.download_id_named(id, output, NamedBy::Caller).await
+        let url = format!("https://drive.google.com/uc?id={id}");
+        self.download_url(url, self.options.format.clone(), output, NamedBy::Caller)
+            .await?;
+        Ok(())
     }
 
-    async fn download_id_named(&self, id: &str, output: &Path, named_by: NamedBy) -> Result<()> {
+    /// Downloads a listed file next to its siblings and returns its local path.
+    async fn download_listed(&self, entry: &DirEntry, path: &Path) -> Result<PathBuf> {
+        let url = entry.link.url("uc");
+        if entry.document.is_none() {
+            return self.download_url(url, None, path, NamedBy::Server).await;
+        }
+
+        // The listing shows a document without the extension that its export has, and does not tell
+        // it from a stored Office file, so the file goes into the directory under its own name.
+        let directory = path.with_file_name("");
+        let format = self.options.format.clone();
+        self.download_url(url, format, &directory, NamedBy::Caller)
+            .await
+    }
+
+    async fn download_url(
+        &self,
+        url: String,
+        format: Option<String>,
+        output: &Path,
+        named_by: NamedBy,
+    ) -> Result<PathBuf> {
         if let Some(parent) = output.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tracing::info!(id = id, output = %output.display(), "downloading from Google Drive");
-
         let opts = DownloadOptions {
-            id: Some(id.to_string()),
+            url: Some(url),
+            id: None,
             options: Options {
                 output: Some(output.to_string_lossy().to_string()),
+                format,
                 ..self.options.clone()
             },
-            ..DownloadOptions::default()
         };
-        download_named(&opts, named_by).await?;
-
-        Ok(())
+        let path = download_named(&opts, named_by).await?;
+        Ok(path.map_or_else(|| output.to_path_buf(), PathBuf::from))
     }
 
     /// Downloads a remote directory tree into `dest_dir`, mirroring its contents.
@@ -270,86 +268,118 @@ impl DriveFolder {
     /// The returned paths contain downloaded files but not directories.
     /// Empty remote folders are still created locally.
     /// Existing files are skipped when resuming and are never replaced.
+    /// Google Docs, Sheets and Slides get the extension of the format they are exported in.
+    /// Entries of a folder that share a name go into directories named after their Google Drive ID.
     ///
     /// # Errors
     ///
-    /// Returns an error if the prefix is not a folder, a file already exists and the download does
-    /// not resume, or any download fails.
+    /// Returns [`Error::Incomplete`] if some entries could not be downloaded.
+    /// Returns another error if the prefix is not a folder that can be listed, or if `dest_dir`
+    /// cannot be created.
     pub async fn download_prefix(&self, prefix: &str, dest_dir: &Path) -> Result<Vec<PathBuf>> {
         let dir_entry = self.resolve(prefix).await?;
-        if !dir_entry.is_folder() {
+        if !dir_entry.link.is_folder {
             return Err(Error::InvalidInput(format!("{prefix} is not a directory")));
         }
+        self.download_tree(&dir_entry.link, dest_dir).await
+    }
 
-        // An explicit stack rather than recursion: an `async fn` that awaits itself needs
-        // boxing on every level, and the traversal order does not matter here.
-        let mut paths = Vec::new();
-        let mut pending = vec![(dir_entry.id, dest_dir.to_path_buf())];
+    async fn download_tree(&self, folder: &DriveLink, dest_dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        let mut failed = Vec::new();
 
-        while let Some((folder_id, local_dir)) = pending.pop() {
-            tokio::fs::create_dir_all(&local_dir).await?;
-            for child in self.list(&folder_id).await? {
-                // Child names come from the remote listing; a name containing separators
-                // or traversal must not place the download outside the destination.
-                let local_path = local_dir.join(sanitize_filename(&child.name));
-                if child.is_folder() {
-                    pending.push((child.id, local_path));
-                } else {
-                    self.download_id_named(&child.id, &local_path, NamedBy::Server)
-                        .await?;
-                    paths.push(local_path);
-                }
+        let mut pending = VecDeque::from(self.enter(folder, dest_dir).await?);
+        while let Some(LocalEntry { entry, path }) = pending.pop_front() {
+            let result = if entry.link.is_folder {
+                self.enter(&entry.link, &path)
+                    .await
+                    .map(|entries| pending.extend(entries))
+            } else {
+                self.download_listed(&entry, &path)
+                    .await
+                    .map(|file| files.push(file))
+            };
+
+            // An entry without a download does not keep the others from being downloaded.
+            if let Err(error) = result {
+                tracing::error!(
+                    path = %path.display(),
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "skipping an entry that could not be downloaded"
+                );
+                failed.push(FailedDownload { path, error });
             }
         }
 
-        Ok(paths)
+        if failed.is_empty() {
+            Ok(files)
+        } else {
+            Err(Error::Incomplete { failed })
+        }
+    }
+
+    /// Lists a remote folder, creates its local counterpart, and gives every entry a path in it.
+    ///
+    /// Google Drive allows entries with equal names, and names that a local file system does not
+    /// tell apart, such as those that differ only in case.
+    /// Each of these goes into a directory that is named after its ID.
+    /// That holds for all of them, not all but one, because the order of a listing can change and a
+    /// resumed download has to find the same paths.
+    async fn enter(&self, folder: &DriveLink, local_dir: &Path) -> Result<Vec<LocalEntry>> {
+        let entries = self.list(folder).await?;
+        tokio::fs::create_dir_all(local_dir).await?;
+
+        let format = self.options.format.as_deref();
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for entry in &entries {
+            *uses.entry(entry.expected_name(format)).or_default() += 1;
+        }
+
+        let entries = entries.into_iter().map(|entry| {
+            // The ID and the name come from the remote side and must not lead out of the directory.
+            let mut directory = local_dir.to_path_buf();
+            if uses.get(&entry.expected_name(format)) > Some(&1) {
+                directory.push(sanitize_filename(&entry.link.id));
+            }
+            let path = directory.join(sanitize_filename(&entry.name));
+            LocalEntry { entry, path }
+        });
+        Ok(entries.collect())
     }
 
     /// Returns the Google Drive identifier of the opened root folder.
     #[must_use]
     pub fn root_id(&self) -> &str {
-        &self.root_id
+        &self.root.id
     }
 
-    async fn fetch_children(&self, folder_id: &str) -> Result<Vec<DirEntry>> {
-        let mut url = format!("https://drive.google.com/drive/folders/{folder_id}");
-        if let Some(ref rk) = self.resource_key {
-            url = format!("{url}?resourcekey={rk}");
+    async fn fetch_children(&self, folder: &DriveLink) -> Result<Vec<DirEntry>> {
+        // Unlike the page that a browser shows, this one lists every entry of a large folder.
+        let url = folder.url("embeddedfolderview");
+        let response = self.client.get(&url).send().await?;
+        let status = response.status();
+        parse_folder_page(&response.text().await?).ok_or_else(|| {
+            Error::Parse(format!(
+                "Google Drive did not list the folder {url} (HTTP {status}); \
+                 it has to be shared with 'Anyone with the link'"
+            ))
+        })
+    }
+}
+
+impl DirEntry {
+    /// Returns the local name that the entry would get, in lower case, to compare it with others.
+    fn expected_name(&self, format: Option<&str>) -> String {
+        let name = sanitize_filename(&self.name).to_lowercase();
+        let Some(document) = self.document else {
+            return name;
+        };
+        let extension = format.unwrap_or(document.office_format());
+        if Path::new(&name).extension() == Some(OsStr::new(extension)) {
+            name
+        } else {
+            format!("{name}.{extension}")
         }
-
-        for _ in 0..2 {
-            let fetch_url = if is_google_drive_url(&url) {
-                if url.contains('?') {
-                    format!("{url}&hl=en")
-                } else {
-                    format!("{url}?hl=en")
-                }
-            } else {
-                url.clone()
-            };
-
-            let res = self.client.get(&fetch_url).send().await?;
-            if res.status().as_u16() != 200 {
-                return Err(Error::Parse(format!(
-                    "folder listing returned HTTP {}",
-                    res.status()
-                )));
-            }
-
-            let response_url = res.url().to_string();
-            let text = res.text().await?;
-
-            if is_google_drive_url(&fetch_url) || !is_google_drive_url(&response_url) {
-                let parsed = parse_folder_page(&fetch_url, &text)?;
-                return Ok(parsed.children.into_iter().map(DirEntry::from).collect());
-            }
-
-            url = response_url;
-        }
-
-        Err(Error::Parse(format!(
-            "failed to list folder {folder_id} after retries"
-        )))
     }
 }
 
@@ -362,8 +392,6 @@ pub struct DownloadFolderOptions {
     pub id: Option<String>,
     /// Controls output, transport, resumption, and progress reporting.
     pub options: Options,
-    /// Allows folders containing 50 or more files when `true`.
-    pub ignore_file_limit: bool,
 }
 
 /// Downloads an entire Google Drive folder tree.
@@ -373,13 +401,13 @@ pub struct DownloadFolderOptions {
 /// The returned strings are local file paths that were downloaded or skipped as already complete.
 /// When the configured output ends with a path separator, the folder ID is appended as the local
 /// root directory name.
-/// Existing files are skipped when resuming and are never replaced.
+/// Files are named and kept as [`DriveFolder::download_prefix`] describes.
 ///
 /// # Errors
 ///
-/// Returns an error if the input is invalid, HTTP requests fail, the file
-/// limit is exceeded, a file already exists and the download does not resume, or filesystem
-/// operations fail.
+/// Returns [`Error::Incomplete`] if some entries could not be downloaded.
+/// Returns another error if the input is invalid, the folder cannot be listed, or the output
+/// directory cannot be created.
 #[tracing::instrument(
     name = "download_folder",
     level = "info",
@@ -389,7 +417,6 @@ pub struct DownloadFolderOptions {
         id = ?opts.id,
         output = ?opts.options.output,
         quiet = opts.options.quiet,
-        ignore_file_limit = opts.ignore_file_limit,
         resume = opts.options.resume
     )
 )]
@@ -413,119 +440,21 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
 
     let folder = DriveFolder::open_with_client(&url, client)?.with_options(opts.options.clone());
 
-    if !opts.options.quiet {
-        tracing::info!("retrieving folder contents");
-    }
-
-    let entries = folder.list_recursive().await?;
-
-    if !opts.options.quiet {
-        tracing::info!(file_count = entries.len(), "folder contents retrieved");
-    }
-
-    if !opts.ignore_file_limit {
-        let file_count = entries.iter().filter(|e| !e.is_folder).count();
-        if file_count >= MAX_FILES {
-            return Err(Error::FolderLimit(format!(
-                "folder has {file_count} files (limit is {MAX_FILES}); \
-                 use --ignore-file-limit to override"
-            )));
-        }
-    }
-
-    let output = opts
-        .options
-        .output
-        .clone()
-        .unwrap_or_else(|| format!(".{}", std::path::MAIN_SEPARATOR));
-
-    let root_name = folder.root_id().to_string();
+    let output = opts.options.output.as_deref().unwrap_or("./");
     let root_dir = if output.ends_with(std::path::is_separator) {
-        Path::new(&output).join(&root_name)
+        Path::new(output).join(sanitize_filename(folder.root_id()))
     } else {
-        PathBuf::from(&output)
+        PathBuf::from(output)
     };
 
-    tokio::fs::create_dir_all(&root_dir).await?;
-
-    let mut files: Vec<String> = Vec::new();
-    for entry in &entries {
-        let local_path = sanitized_local_path(&root_dir, &entry.path);
-
-        if entry.is_folder {
-            tokio::fs::create_dir_all(&local_path).await?;
-            continue;
-        }
-
-        let mut file_url = format!("https://drive.google.com/uc?id={}", entry.id);
-        if let Some(ref rk) = folder.resource_key {
-            file_url = format!("{file_url}&resourcekey={rk}");
-        }
-
-        let file_opts = DownloadOptions {
-            url: Some(file_url),
-            options: Options {
-                output: Some(local_path.to_string_lossy().to_string()),
-                quiet: opts.options.quiet,
-                proxy: opts.options.proxy.clone(),
-                speed: opts.options.speed,
-                use_cookies: opts.options.use_cookies,
-                verify: opts.options.verify,
-                resume: opts.options.resume,
-                user_agent: opts.options.user_agent.clone(),
-                progress: opts.options.progress.clone(),
-            },
-            ..DownloadOptions::default()
-        };
-
-        match download_named(&file_opts, NamedBy::Server).await? {
-            Some(path) => files.push(path),
-            None => {
-                return Err(Error::FileUrlRetrieval(format!(
-                    "download failed for file {} ({})",
-                    entry.path, entry.id
-                )));
-            }
-        }
-    }
+    let files = folder.download_tree(&folder.root, &root_dir).await?;
 
     if !opts.options.quiet {
         tracing::info!(files_downloaded = files.len(), "download completed");
     }
 
-    Ok(files)
-}
-
-/// Joins a slash-separated remote path onto `root`, sanitizing every component.
-///
-/// The components are remote file and folder names; a name containing separators or
-/// traversal must not place the download outside the destination.
-fn sanitized_local_path(root: &Path, remote_path: &str) -> PathBuf {
-    remote_path
-        .split('/')
-        .fold(root.to_path_buf(), |dir, component| {
-            dir.join(sanitize_filename(component))
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::sanitized_local_path;
-    use std::path::Path;
-
-    #[test]
-    fn sanitized_local_path_keeps_clean_names() {
-        assert_eq!(
-            sanitized_local_path(Path::new("/dest"), "models/weights.onnx"),
-            Path::new("/dest/models/weights.onnx")
-        );
-    }
-
-    #[test]
-    fn sanitized_local_path_contains_traversal() {
-        assert_eq!(
-            sanitized_local_path(Path::new("/dest"), r"../outside/..\evil"),
-            Path::new("/dest/_/outside/.._evil")
-        );
-    }
+    Ok(files
+        .into_iter()
+        .map(|file| file.to_string_lossy().to_string())
+        .collect())
 }

@@ -11,9 +11,12 @@ pub enum Error {
     #[error("{0}")]
     FileUrlRetrieval(String),
 
-    /// A folder contains at least the configured maximum number of files.
-    #[error("{0}")]
-    FolderLimit(String),
+    /// Some entries of a folder could not be downloaded, while all others were.
+    #[error("could not download {}", list_paths(failed))]
+    Incomplete {
+        /// What is missing from the local folder.
+        failed: Vec<FailedDownload>,
+    },
 
     /// Caller-provided options or identifiers are inconsistent or unsupported.
     #[error("{0}")]
@@ -48,10 +51,23 @@ pub enum Error {
     /// A URL required by a download operation was malformed.
     #[error(transparent)]
     UrlParse(#[from] url::ParseError),
+}
 
-    /// Embedded Google Drive metadata was not valid JSON.
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
+/// A file or folder that a folder download is missing.
+#[derive(Debug)]
+pub struct FailedDownload {
+    /// Local path that the entry would have.
+    pub path: PathBuf,
+    /// Why the entry could not be downloaded.
+    pub error: Error,
+}
+
+fn list_paths(failed: &[FailedDownload]) -> String {
+    let paths: Vec<String> = failed
+        .iter()
+        .map(|failed| failed.path.display().to_string())
+        .collect();
+    paths.join(", ")
 }
 
 /// A result whose error type is [`enum@Error`].

@@ -48,8 +48,8 @@ fn every_link_with_a_file_id_downloads_the_file() -> eyre::Result<()> {
 #[test]
 fn a_folder_link_downloads_the_folder() -> eyre::Result<()> {
     let drive = FakeDrive::start(|request| {
-        if request.url.contains("/drive/folders/FOLDER_ID") {
-            Reply::folder(&[("FILE_ID", "report.pdf")])
+        if request.url == "https://drive.google.com/embeddedfolderview?id=FOLDER_ID" {
+            Reply::folder(&[("https://drive.google.com/file/d/FILE_ID/view", "report.pdf")])
         } else {
             serve_file(request)
         }
