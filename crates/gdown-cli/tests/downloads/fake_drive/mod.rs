@@ -15,6 +15,8 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 /// A request as the server would see it, with the URL in full.
 pub struct Request {
     pub url: String,
+    /// First byte asked for by an open-ended `Range` header.
+    pub range_start: Option<usize>,
 }
 
 pub struct Reply {
@@ -165,10 +167,16 @@ fn read_request(connection: &mut BufReader<impl Read>) -> eyre::Result<Request> 
         .ok_or_else(|| eyre::eyre!("malformed request line: {line}"))?
         .to_string();
 
-    // The headers end at the first empty line.
-    while !line.trim_end().is_empty() {
+    let mut range_start = None;
+    loop {
         line.clear();
         connection.read_line(&mut line)?;
+        let header = line.trim_end().to_ascii_lowercase();
+        if header.is_empty() {
+            return Ok(Request { url, range_start });
+        }
+        if let Some(range) = header.strip_prefix("range: bytes=") {
+            range_start = Some(range.trim_end_matches('-').parse()?);
+        }
     }
-    Ok(Request { url })
 }

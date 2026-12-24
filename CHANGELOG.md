@@ -9,6 +9,12 @@
   another program. It does not continue a `.part` file of an earlier version either: rename that file
   to continue it.
 - **On Windows, characters that are not allowed in file names become `_`.**
+- **An HTTP error response is an error.** Its body is no longer saved as the file or appended to a
+  partial one.
+- **`--continue` resumes exactly `<output>.gdown.part`.** That also works for a plain file name, and the
+  partial file of another output is never touched.
+- **`-O` accepts an existing directory without a trailing slash.** On Windows, `/` ends a directory
+  path too.
 - **Logs go to stderr.** With `-O -`, stdout carries nothing but the file.
 - **Error messages include the reason, such as a refused connection.**
 - **gdown no longer prints the `--proxy` URL, which can include a password.**
