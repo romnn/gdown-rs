@@ -56,7 +56,7 @@ struct Cli {
 
     /// Selects the output file or directory path.
     ///
-    /// End a directory path with the platform's path separator.
+    /// A file goes into an existing directory, or a path that ends in `/`, under its own name.
     #[arg(short = 'O', long)]
     output: Option<String>,
 

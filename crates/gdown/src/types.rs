@@ -29,6 +29,8 @@ pub struct Options {
     /// Selects the output path.
     ///
     /// [`None`] derives a filename or uses the current directory.
+    /// A single file goes into an existing directory, or a path that ends in a separator, under its
+    /// own name.
     /// A value of `-` writes a single-file download to standard output.
     pub output: Option<String>,
     /// Suppresses informational download logging when `true`.

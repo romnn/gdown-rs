@@ -456,7 +456,7 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
         .unwrap_or_else(|| format!(".{}", std::path::MAIN_SEPARATOR));
 
     let root_name = folder.root_id().to_string();
-    let root_dir = if output.ends_with(std::path::MAIN_SEPARATOR) {
+    let root_dir = if output.ends_with(std::path::is_separator) {
         Path::new(&output).join(&root_name)
     } else {
         PathBuf::from(&output)
@@ -472,12 +472,6 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
 
         if entry.is_folder {
             tokio::fs::create_dir_all(&local_path).await?;
-            continue;
-        }
-
-        if opts.options.resume && local_path.is_file() {
-            tracing::debug!(path = %local_path.display(), "skipping already downloaded file");
-            files.push(local_path.to_string_lossy().to_string());
             continue;
         }
 

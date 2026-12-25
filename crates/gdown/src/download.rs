@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use reqwest::header::{HeaderMap, HeaderValue, RANGE};
-use reqwest::{Client, Response};
+use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::{Client, Response, StatusCode};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
@@ -38,16 +38,17 @@ pub struct DownloadOptions {
 /// Exactly one of [`DownloadOptions::url`] and [`DownloadOptions::id`] must be present.
 /// A successful filesystem download returns its output path, while standard-output transfers
 /// return [`None`].
-/// Filesystem transfers use a `.gdown.part` file and rename it only after the response is written
-/// successfully.
+/// Filesystem transfers write to the output path with `.gdown.part` appended, and rename that file
+/// only after the response is written successfully.
+/// Resuming continues the same partial file, which stays as it is when the server refuses.
 /// An existing file is replaced only when [`Options::output`] names it.
 ///
 /// # Errors
 ///
 /// Returns [`Error::AlreadyExists`] when the name taken from the response or URL is in use, except
 /// for a file that is skipped because the download resumes.
-/// Returns another error when options conflict, HTTP or filesystem operations fail, Google Drive
-/// confirmation data cannot be resolved, or resumption finds ambiguous partial files.
+/// Returns another error when options conflict, the server answers with an error status, HTTP or
+/// filesystem operations fail, or Google Drive confirmation data cannot be resolved.
 pub async fn download(opts: &DownloadOptions) -> Result<Option<String>> {
     download_named(opts, NamedBy::Caller).await
 }
@@ -81,6 +82,13 @@ pub(crate) async fn download_named(
     let mut url = resolve_url_or_id(&opts.url, &opts.id, |id| {
         format!("https://drive.google.com/uc?id={id}")
     })?;
+
+    // A path that is known before the response saves the request.
+    if let Some(output) = opts.options.output.as_deref()
+        && is_already_downloaded(Path::new(output), opts)
+    {
+        return Ok(Some(output.to_string()));
+    }
 
     let user_agent = opts
         .options
@@ -157,7 +165,7 @@ pub(crate) async fn download_named(
 
     let (output, named_by) = match opts.options.output.as_deref() {
         Some("-") => return download_to_stdout(res, opts, &url_origin, &current_url).await,
-        Some(path) if !path.ends_with(std::path::MAIN_SEPARATOR) => {
+        Some(path) if output_named_by == NamedBy::Server || !is_directory(path) => {
             (PathBuf::from(path), output_named_by)
         }
         directory => {
@@ -178,6 +186,20 @@ pub(crate) async fn download_named(
         opts,
     )
     .await
+}
+
+/// Returns whether resuming finds a finished file.
+fn is_already_downloaded(output: &Path, opts: &DownloadOptions) -> bool {
+    let is_finished = opts.options.resume && output.is_file();
+    if is_finished {
+        tracing::debug!(output = %output.display(), "skipping already downloaded file");
+    }
+    is_finished
+}
+
+/// Returns whether an output path from the caller stands for a directory to put the file into.
+fn is_directory(output: &str) -> bool {
+    output.ends_with(std::path::is_separator) || Path::new(output).is_dir()
 }
 
 async fn resolve_gdrive_response(
@@ -290,7 +312,7 @@ async fn resolve_gdrive_response(
         break;
     }
 
-    Ok((res, current_url))
+    Ok((res.error_for_status()?, current_url))
 }
 
 async fn download_to_file(
@@ -302,11 +324,8 @@ async fn download_to_file(
     named_by: NamedBy,
     opts: &DownloadOptions,
 ) -> Result<Option<String>> {
-    let mut resume = opts.options.resume;
     let output_path = Path::new(output);
-
-    if resume && output_path.is_file() {
-        tracing::debug!(output = %output, "skipping already downloaded file");
+    if is_already_downloaded(output_path, opts) {
         return Ok(Some(output.to_string()));
     }
     // A broken link has the name too, although it does not exist as a file.
@@ -316,93 +335,65 @@ async fn download_to_file(
         });
     }
 
-    let dir = output_path
-        .parent()
-        .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
-    let basename = output_path
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let mut existing_parts: Vec<PathBuf> = Vec::new();
-    if dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            // Other programs name their partial files `.part`, so this has to be more specific.
-            if fname.starts_with(&basename) && fname.ends_with(".gdown.part") {
-                existing_parts.push(entry.path());
-            }
-        }
-    }
-
-    let tmp_file = if resume && !existing_parts.is_empty() {
-        if existing_parts.len() != 1 {
-            return Err(Error::InvalidInput(format!(
-                "multiple .gdown.part files found for {basename}; remove all but one to resume"
-            )));
-        }
-        existing_parts.into_iter().next().unwrap_or_else(|| {
-            resume = false;
-            dir.join(format!("{basename}.gdown.part"))
-        })
+    // Other programs name their partial files `.part`, so this has to be more specific.
+    let part_file = PathBuf::from(format!("{output}.gdown.part"));
+    let mut offset = if opts.options.resume {
+        tokio::fs::metadata(&part_file)
+            .await
+            .map_or(0, |part_file| part_file.len())
     } else {
-        resume = false;
-        dir.join(format!("{basename}.gdown.part"))
+        0
     };
 
-    // The file closes at the end of this block, before the rename moves it into place.
-    {
-        let mut open_options = tokio::fs::OpenOptions::new();
-        open_options.create(true);
-        if resume {
-            open_options.append(true);
-        } else {
-            // A fresh download restarts from byte zero: a `.gdown.part` left behind by a failed
-            // earlier attempt must be truncated here, or the full response body would be
-            // appended after the stale partial bytes and the corrupt result renamed into
-            // place as if it were the real file.
-            open_options.write(true).truncate(true);
-        }
-        let mut f = open_options.open(&tmp_file).await?;
-
-        let mut start_size = f.metadata().await?.len();
-        if start_size > 0 && resume {
-            let mut headers = HeaderMap::new();
-            let range_value = format!("bytes={start_size}-");
-            let header_value: HeaderValue = range_value
-                .parse()
-                .map_err(|e| Error::Parse(format!("invalid header value: {e}")))?;
-            headers.insert(RANGE, header_value);
-            res = client.get(current_url).headers(headers).send().await?;
-
-            if res.status().as_u16() == 200 {
-                // The server ignored the range and sends the whole file, so the partial bytes go.
-                f = tokio::fs::File::create(&tmp_file).await?;
-                start_size = 0;
+    // A partial file with every byte only needs its final name.
+    // Servers refuse a range that starts after the last byte.
+    if offset == 0 || content_length(&res) != Some(offset) {
+        if offset > 0 {
+            res = client
+                .get(current_url)
+                .header(RANGE, format!("bytes={offset}-"))
+                .send()
+                .await?
+                .error_for_status()?;
+            match res.status() {
+                // The server ignored the range and sends the whole file.
+                StatusCode::OK => offset = 0,
+                StatusCode::PARTIAL_CONTENT if is_rest_from(&res, offset) => {}
+                status => {
+                    return Err(Error::Parse(format!(
+                        "the server did not send the rest of the file from byte {offset} on \
+                         (HTTP {status})"
+                    )));
+                }
             }
         }
 
         if !opts.options.quiet {
-            log_download_info(url_origin, current_url, output, resume, &tmp_file);
+            log_download_info(url_origin, current_url, output, offset > 0, &part_file);
         }
 
-        let total = content_length(&res).map(|v| v + start_size);
-        let progress = opts.options.progress.as_deref();
-
+        let mut file = if offset > 0 {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&part_file)
+                .await?
+        } else {
+            tokio::fs::File::create(&part_file).await?
+        };
+        let total = content_length(&res).map(|remaining| offset + remaining);
         stream_response(
             &mut res,
-            &mut f,
-            progress,
+            &mut file,
+            opts.options.progress.as_deref(),
             total,
             opts.options.speed,
-            start_size,
+            offset,
         )
         .await?;
+        // The file closes here, before the rename moves it into place.
     }
 
-    move_into_place(&tmp_file, output_path, named_by).await?;
+    move_into_place(&part_file, output_path, named_by).await?;
 
     Ok(Some(output.to_string()))
 }
@@ -430,6 +421,23 @@ async fn move_into_place(part_file: &Path, output: &Path, named_by: NamedBy) -> 
         return Err(err.into());
     }
     Ok(())
+}
+
+/// Returns whether a partial response holds every byte from `offset` to the end of the file.
+///
+/// A server may also answer with less than it was asked for.
+fn is_rest_from(res: &Response, offset: u64) -> bool {
+    res.headers()
+        .get(CONTENT_RANGE)
+        .and_then(|range| range.to_str().ok())
+        .and_then(|range| {
+            let (last, total) = range
+                .strip_prefix(&format!("bytes {offset}-"))?
+                .split_once('/')?;
+            let end = last.parse::<u64>().ok()?.checked_add(1)?;
+            Some(end == total.parse::<u64>().ok()?)
+        })
+        .unwrap_or(false)
 }
 
 async fn download_to_stdout(
@@ -481,11 +489,11 @@ fn log_download_info(
     current_url: &str,
     output: &str,
     resume: bool,
-    tmp_file: &Path,
+    part_file: &Path,
 ) {
     tracing::info!("downloading");
     if resume {
-        tracing::info!(tmp_file = %tmp_file.display(), "resume enabled");
+        tracing::info!(part_file = %part_file.display(), "resuming");
     }
     if url_origin == current_url {
         tracing::info!(from = %current_url, "source");
