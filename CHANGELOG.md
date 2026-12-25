@@ -11,6 +11,13 @@
 - **On Windows, characters that are not allowed in file names become `_`.**
 - **An HTTP error response is an error.** Its body is no longer saved as the file or appended to a
   partial one.
+- **Every Google Drive link downloads what it points to.** Share links, `/preview` links and the
+  address a browser downloads from work like an ID, and a folder link needs no `--folder`. `--fuzzy`
+  and `DownloadOptions::fuzzy` are gone: remove them from your calls.
+- **A web page from Google Drive is never saved as the file.** A link without an ID, a refused file or
+  a second confirmation page is an error.
+- **Shared HTML files and `--format html` download.**
+- **Google Docs, Sheets and Slides export again** now that Google answers their ID with 404.
 - **`--continue` resumes exactly `<output>.gdown.part`.** That also works for a plain file name, and the
   partial file of another output is never touched.
 - **`-O` accepts an existing directory without a trailing slash.** On Windows, `/` ends a directory

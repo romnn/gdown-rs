@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{Client, Response, StatusCode};
 use tokio::io::AsyncWriteExt;
 use url::Url;
@@ -13,8 +13,8 @@ use crate::client::{
 };
 use crate::error::{Error, Result};
 use crate::parse::{
-    confirm_token_from_headers, confirm_token_from_html, extract_resource_key,
-    filename_from_response, parse_url, title_from_html, url_from_gdrive_confirmation,
+    Document, DriveLink, append_resource_key, filename_from_response, is_google_drive_url,
+    parse_url, url_from_gdrive_confirmation,
 };
 use crate::types::{Options, resolve_url_or_id};
 
@@ -27,8 +27,6 @@ pub struct DownloadOptions {
     pub id: Option<String>,
     /// Controls output, transport, resumption, and progress reporting.
     pub options: Options,
-    /// Converts a recognized Google Drive sharing URL into a direct-download request.
-    pub fuzzy: bool,
     /// Overrides the default export format for Google Docs, Sheets, or Slides.
     pub format: Option<String>,
 }
@@ -36,6 +34,7 @@ pub struct DownloadOptions {
 /// Downloads one file from Google Drive or another HTTP URL.
 ///
 /// Exactly one of [`DownloadOptions::url`] and [`DownloadOptions::id`] must be present.
+/// Every link that [`parse_url`] recognizes as a file downloads that file.
 /// A successful filesystem download returns its output path, while standard-output transfers
 /// return [`None`].
 /// Filesystem transfers write to the output path with `.gdown.part` appended, and rename that file
@@ -47,8 +46,9 @@ pub struct DownloadOptions {
 ///
 /// Returns [`Error::AlreadyExists`] when the name taken from the response or URL is in use, except
 /// for a file that is skipped because the download resumes.
-/// Returns another error when options conflict, the server answers with an error status, HTTP or
-/// filesystem operations fail, or Google Drive confirmation data cannot be resolved.
+/// Returns [`Error::FileUrlRetrieval`] when Google Drive answers with a web page instead of a file.
+/// Returns another error when options conflict, the link names a folder, the server answers with an
+/// error status, or HTTP or filesystem operations fail.
 pub async fn download(opts: &DownloadOptions) -> Result<Option<String>> {
     download_named(opts, NamedBy::Caller).await
 }
@@ -71,7 +71,6 @@ pub(crate) enum NamedBy {
         url = ?opts.url,
         id = ?opts.id,
         output = ?opts.options.output,
-        fuzzy = opts.fuzzy,
         resume = opts.options.resume,
     )
 )]
@@ -79,7 +78,7 @@ pub(crate) async fn download_named(
     opts: &DownloadOptions,
     output_named_by: NamedBy,
 ) -> Result<Option<String>> {
-    let mut url = resolve_url_or_id(&opts.url, &opts.id, |id| {
+    let url_origin = resolve_url_or_id(&opts.url, &opts.id, |id| {
         format!("https://drive.google.com/uc?id={id}")
     })?;
 
@@ -96,9 +95,6 @@ pub(crate) async fn download_named(
         .as_deref()
         .unwrap_or(default_file_user_agent());
 
-    let url_origin = url.clone();
-    let resource_key = extract_resource_key(&url_origin);
-
     let client = build_client(
         opts.options.proxy.as_deref(),
         opts.options.use_cookies,
@@ -106,80 +102,43 @@ pub(crate) async fn download_named(
         opts.options.verify,
     )?;
 
-    let parsed = parse_url(&url);
-    let gdrive_file_id = parsed.file_id;
-
-    if opts.fuzzy
-        && let Some(ref fid) = gdrive_file_id
-    {
-        url = format!("https://drive.google.com/uc?id={fid}");
-        if let Some(ref rk) = resource_key {
-            url = format!("{url}&resourcekey={rk}");
+    let RemoteFile { url, response } = match parse_url(&url_origin) {
+        Some(link) if link.is_folder => {
+            return Err(Error::InvalidInput(format!(
+                "{url_origin} is a folder, not a file"
+            )));
         }
-    }
-
-    let is_gdrive_download_link = if opts.fuzzy && gdrive_file_id.is_some() {
-        true
-    } else {
-        parsed.is_download_link
+        Some(link) => open_drive_file(&client, &link, opts.format.as_deref()).await?,
+        None => RemoteFile {
+            response: request_file(&client, &url_origin, 0).await?,
+            url: url_origin.clone(),
+        },
     };
 
-    if !is_gdrive_download_link
-        && !opts.fuzzy
-        && let Some(ref fid) = gdrive_file_id
-    {
-        tracing::warn!(
-            file_id = %fid,
-            suggested_url = %format!("https://drive.google.com/uc?id={fid}"),
-            "not a direct download link; consider using --fuzzy"
-        );
-    }
-
-    let (res, current_url) = resolve_gdrive_response(
-        &client,
-        url,
-        &url_origin,
-        gdrive_file_id.as_deref(),
-        is_gdrive_download_link,
-        resource_key.as_deref(),
-        opts.format.as_deref(),
-    )
-    .await?;
-
-    let filename_from_url = if gdrive_file_id.is_some() && is_gdrive_download_link {
-        filename_from_response(&res)
+    let remote_name = if is_google_drive_url(&url_origin) {
+        filename_from_response(&response)
     } else {
         None
     }
-    .or_else(|| {
-        let url_path = Url::parse(&current_url)
-            .map(|u| u.path().to_string())
-            .unwrap_or_default();
-        let basename = Path::new(&url_path).file_name().map_or_else(
-            || "download".to_string(),
-            |f| f.to_string_lossy().to_string(),
-        );
-        Some(sanitize_filename(&basename))
-    })
-    .unwrap_or_else(|| "download".to_string());
+    .unwrap_or_else(|| filename_from_url(&url));
 
     let (output, named_by) = match opts.options.output.as_deref() {
-        Some("-") => return download_to_stdout(res, opts, &url_origin, &current_url).await,
+        Some("-") => return download_to_stdout(response, opts, &url_origin, &url).await,
         Some(path) if output_named_by == NamedBy::Server || !is_directory(path) => {
             (PathBuf::from(path), output_named_by)
         }
         directory => {
             let directory = Path::new(directory.unwrap_or_default());
             tokio::fs::create_dir_all(directory).await?;
-            (directory.join(&filename_from_url), NamedBy::Server)
+            (directory.join(&remote_name), NamedBy::Server)
         }
     };
     let output = output.to_string_lossy();
 
     download_to_file(
         &client,
-        res,
-        &current_url,
+        response,
+        &url,
         &url_origin,
         &output,
         named_by,
@@ -202,117 +161,124 @@ fn is_directory(output: &str) -> bool {
     output.ends_with(std::path::is_separator) || Path::new(output).is_dir()
 }
 
-async fn resolve_gdrive_response(
+/// Returns the last component of a URL's path as a file name.
+fn filename_from_url(url: &str) -> String {
+    let path = Url::parse(url)
+        .map(|url| url.path().to_string())
+        .unwrap_or_default();
+    Path::new(&path).file_name().map_or_else(
+        || "download".to_string(),
+        |name| sanitize_filename(&name.to_string_lossy()),
+    )
+}
+
+/// A file that a server has started to send.
+struct RemoteFile {
+    /// Address that serves the file, and can serve the rest of it later.
+    url: String,
+    response: Response,
+}
+
+/// Requests the bytes of a file from `offset` on.
+///
+/// A web page about the file is an error, so it never ends up on disk in its place.
+async fn request_file(client: &Client, url: &str, offset: u64) -> Result<Response> {
+    let mut request = client.get(url);
+    if offset > 0 {
+        request = request.header(RANGE, format!("bytes={offset}-"));
+    }
+    let response = request.send().await?;
+
+    if is_google_drive_url(url) && is_web_page(&response) {
+        let status = response.status();
+        let page = read_response_limited(response).await?;
+        return Err(page_error(status, &page, url));
+    }
+    Ok(response.error_for_status()?)
+}
+
+/// Requests a file on Google Drive, going through the page that may stand in front of it.
+async fn open_drive_file(
     client: &Client,
-    initial_url: String,
-    url_origin: &str,
-    gdrive_file_id: Option<&str>,
-    is_gdrive_download_link: bool,
-    resource_key: Option<&str>,
+    link: &DriveLink,
     format: Option<&str>,
-) -> Result<(Response, String)> {
-    let url_after_fuzzy = initial_url.clone();
-    let mut current_url = initial_url;
-    let mut res;
+) -> Result<RemoteFile> {
+    let url = link.url("uc");
+    let response = client.get(&url).send().await?;
 
-    loop {
-        res = client.get(&current_url).send().await?;
+    let url = if !response.status().is_success() || is_web_page(&response) {
+        url_behind_page(client, link, format, response).await?
+    } else if format.is_some_and(|format| format != "pptx")
+        && filename_from_response(&response).is_some_and(|name| {
+            Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "pptx")
+        })
+    {
+        // Google exports a presentation right away, but only in this format.
+        Document::Presentation.export_url(&link.id, format)
+    } else {
+        return Ok(RemoteFile { url, response });
+    };
 
-        if !(gdrive_file_id.is_some() && is_gdrive_download_link) {
-            break;
-        }
+    Ok(RemoteFile {
+        response: request_file(client, &url, 0).await?,
+        url,
+    })
+}
 
-        if current_url == url_after_fuzzy
-            && res.status().as_u16() == 500
-            && let Some(fid) = gdrive_file_id
-        {
-            current_url = format!("https://drive.google.com/open?id={fid}");
-            if let Some(rk) = resource_key {
-                current_url = format!("{current_url}&resourcekey={rk}");
-            }
-            continue;
-        }
+/// Finds the address that serves the file behind a page.
+///
+/// The page is either that of a document, which has to be exported, or a question whether to
+/// download a file that Google did not scan for viruses.
+async fn url_behind_page(
+    client: &Client,
+    link: &DriveLink,
+    format: Option<&str>,
+    response: Response,
+) -> Result<String> {
+    let status = response.status();
+    let mut page_url = response.url().clone();
+    let mut page = read_response_limited(response).await?;
 
-        let content_type = res
-            .headers()
-            .get("Content-Type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        if content_type.starts_with("text/html") {
-            let headers = res.headers().clone();
-            let text = read_response_limited(res).await?;
-
-            if let Some(title) = title_from_html(&text)
-                && let Some(fid) = gdrive_file_id
-            {
-                let redirect = if title.ends_with(" - Google Docs") {
-                    let fmt = format.unwrap_or("docx");
-                    Some(format!(
-                        "https://docs.google.com/document/d/{fid}/export?format={fmt}"
-                    ))
-                } else if title.ends_with(" - Google Sheets") {
-                    let fmt = format.unwrap_or("xlsx");
-                    Some(format!(
-                        "https://docs.google.com/spreadsheets/d/{fid}/export?format={fmt}"
-                    ))
-                } else if title.ends_with(" - Google Slides") {
-                    let fmt = format.unwrap_or("pptx");
-                    Some(format!(
-                        "https://docs.google.com/presentation/d/{fid}/export?format={fmt}"
-                    ))
-                } else {
-                    None
-                };
-                if let Some(new_url) = redirect {
-                    current_url = new_url;
-                    continue;
-                }
-            }
-
-            match url_from_gdrive_confirmation(&text) {
-                Ok(new_url) => {
-                    current_url = append_resource_key(new_url, resource_key);
-                    continue;
-                }
-                Err(e) => {
-                    if let Some(fid) = gdrive_file_id {
-                        let token = confirm_token_from_headers(&headers)
-                            .or_else(|| confirm_token_from_html(&text));
-                        if let Some(token) = token {
-                            let new_url = format!(
-                                "https://drive.google.com/uc?export=download&id={fid}&confirm={token}"
-                            );
-                            current_url = append_resource_key(new_url, resource_key);
-                            continue;
-                        }
-                    }
-                    return Err(Error::FileUrlRetrieval(format!(
-                        "Failed to retrieve file url:\n\n\t{e}\n\n\
-                         You may still be able to access the file from the browser:\
-                         \n\n\t{url_origin}\n"
-                    )));
-                }
-            }
-        }
-
-        if let Some(cd) = res.headers().get("Content-Disposition")
-            && let Ok(cd_str) = cd.to_str()
-            && cd_str.ends_with("pptx")
-            && let Some(fmt) = format
-            && fmt != "pptx"
-            && let Some(fid) = gdrive_file_id
-        {
-            current_url =
-                format!("https://docs.google.com/presentation/d/{fid}/export?format={fmt}");
-            continue;
-        }
-
-        break;
+    // Google refuses to serve a document as a file, and only the document's own page tells its kind.
+    if !status.is_success() && !page.contains("uc-error-subcaption") {
+        let response = client.get(link.url("open")).send().await?;
+        page_url = response.url().clone();
+        page = read_response_limited(response).await?;
     }
 
-    Ok((res.error_for_status()?, current_url))
+    if let Some(document) = Document::from_url(&page_url) {
+        return Ok(document.export_url(&link.id, format));
+    }
+    match url_from_gdrive_confirmation(&page) {
+        Ok(url) => Ok(append_resource_key(url, link.resource_key.as_deref())),
+        Err(_) => Err(page_error(status, &page, &link.url("uc"))),
+    }
+}
+
+/// Returns whether a response is a web page to look at.
+///
+/// An HTML file that is downloaded comes with a `Content-Disposition` header.
+fn is_web_page(response: &Response) -> bool {
+    let headers = response.headers();
+    !headers.contains_key(CONTENT_DISPOSITION)
+        && headers
+            .get(CONTENT_TYPE)
+            .and_then(|content_type| content_type.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("text/html"))
+}
+
+/// Explains a page that Google Drive sent instead of a file.
+fn page_error(status: StatusCode, page: &str, url: &str) -> Error {
+    let reason = match url_from_gdrive_confirmation(page) {
+        Ok(_) => "It asks for another confirmation.".to_string(),
+        Err(err) => err.to_string(),
+    };
+    Error::FileUrlRetrieval(format!(
+        "Google Drive answered with a web page (HTTP {status}) instead of the file. {reason} \
+         You may still be able to access the file from the browser: {url}"
+    ))
 }
 
 async fn download_to_file(
@@ -349,12 +315,7 @@ async fn download_to_file(
     // Servers refuse a range that starts after the last byte.
     if offset == 0 || content_length(&res) != Some(offset) {
         if offset > 0 {
-            res = client
-                .get(current_url)
-                .header(RANGE, format!("bytes={offset}-"))
-                .send()
-                .await?
-                .error_for_status()?;
+            res = request_file(client, current_url, offset).await?;
             match res.status() {
                 // The server ignored the range and sends the whole file.
                 StatusCode::OK => offset = 0,
@@ -469,19 +430,6 @@ async fn download_to_stdout(
 
     out.flush().await?;
     Ok(None)
-}
-
-fn append_resource_key(mut url: String, resource_key: Option<&str>) -> String {
-    if let Some(rk) = resource_key
-        && !url.contains("resourcekey=")
-    {
-        if url.contains('?') {
-            url = format!("{url}&resourcekey={rk}");
-        } else {
-            url = format!("{url}?resourcekey={rk}");
-        }
-    }
-    url
 }
 
 fn log_download_info(
