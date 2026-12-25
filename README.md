@@ -74,6 +74,9 @@ gdown FILE_ID -O output.bin
 gdown FILE_ID -O ./downloads/
 ```
 
+A file is replaced only when `-O` names it. If the name comes from Google Drive and is already taken,
+gdown stops with an error.
+
 ### Stream to stdout
 
 ```bash

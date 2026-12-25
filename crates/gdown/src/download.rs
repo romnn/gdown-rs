@@ -38,17 +38,34 @@ pub struct DownloadOptions {
 /// Exactly one of [`DownloadOptions::url`] and [`DownloadOptions::id`] must be present.
 /// A successful filesystem download returns its output path, while standard-output transfers
 /// return [`None`].
-/// Filesystem transfers use a `.part` file and rename it only after the response is written
+/// Filesystem transfers use a `.gdown.part` file and rename it only after the response is written
 /// successfully.
+/// An existing file is replaced only when [`Options::output`] names it.
 ///
 /// # Errors
 ///
-/// Returns an error when options conflict, HTTP or filesystem operations fail, Google Drive
+/// Returns [`Error::AlreadyExists`] when the name taken from the response or URL is in use, except
+/// for a file that is skipped because the download resumes.
+/// Returns another error when options conflict, HTTP or filesystem operations fail, Google Drive
 /// confirmation data cannot be resolved, or resumption finds ambiguous partial files.
+pub async fn download(opts: &DownloadOptions) -> Result<Option<String>> {
+    download_named(opts, NamedBy::Caller).await
+}
+
+/// Who picked the name of a downloaded file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedBy {
+    /// The caller, who may name an existing file to replace it.
+    Caller,
+    /// The remote side, whose names must not replace anything.
+    Server,
+}
+
+/// Downloads one file to an output path that `output_named_by` picked.
 #[tracing::instrument(
     name = "download",
     level = "info",
-    skip(opts),
+    skip(opts, output_named_by),
     fields(
         url = ?opts.url,
         id = ?opts.id,
@@ -57,7 +74,10 @@ pub struct DownloadOptions {
         resume = opts.options.resume,
     )
 )]
-pub async fn download(opts: &DownloadOptions) -> Result<Option<String>> {
+pub(crate) async fn download_named(
+    opts: &DownloadOptions,
+    output_named_by: NamedBy,
+) -> Result<Option<String>> {
     let mut url = resolve_url_or_id(&opts.url, &opts.id, |id| {
         format!("https://drive.google.com/uc?id={id}")
     })?;
@@ -135,28 +155,29 @@ pub async fn download(opts: &DownloadOptions) -> Result<Option<String>> {
     })
     .unwrap_or_else(|| "download".to_string());
 
-    let mut output = opts
-        .options
-        .output
-        .clone()
-        .unwrap_or_else(|| filename_from_url.clone());
-
-    if output == "-" {
-        return download_to_stdout(res, opts, &url_origin, &current_url).await;
-    }
-
-    if output.ends_with(std::path::MAIN_SEPARATOR) {
-        let output_dir = Path::new(&output);
-        if !output_dir.exists() {
-            tokio::fs::create_dir_all(output_dir).await?;
+    let (output, named_by) = match opts.options.output.as_deref() {
+        Some("-") => return download_to_stdout(res, opts, &url_origin, &current_url).await,
+        Some(path) if !path.ends_with(std::path::MAIN_SEPARATOR) => {
+            (PathBuf::from(path), output_named_by)
         }
-        output = output_dir
-            .join(&filename_from_url)
-            .to_string_lossy()
-            .to_string();
-    }
+        directory => {
+            let directory = Path::new(directory.unwrap_or_default());
+            tokio::fs::create_dir_all(directory).await?;
+            (directory.join(&filename_from_url), NamedBy::Server)
+        }
+    };
+    let output = output.to_string_lossy();
 
-    download_to_file(&client, res, &current_url, &url_origin, &output, opts).await
+    download_to_file(
+        &client,
+        res,
+        &current_url,
+        &url_origin,
+        &output,
+        named_by,
+        opts,
+    )
+    .await
 }
 
 async fn resolve_gdrive_response(
@@ -278,6 +299,7 @@ async fn download_to_file(
     current_url: &str,
     url_origin: &str,
     output: &str,
+    named_by: NamedBy,
     opts: &DownloadOptions,
 ) -> Result<Option<String>> {
     let mut resume = opts.options.resume;
@@ -286,6 +308,12 @@ async fn download_to_file(
     if resume && output_path.is_file() {
         tracing::debug!(output = %output, "skipping already downloaded file");
         return Ok(Some(output.to_string()));
+    }
+    // A broken link has the name too, although it does not exist as a file.
+    if named_by == NamedBy::Server && output_path.symlink_metadata().is_ok() {
+        return Err(Error::AlreadyExists {
+            path: output_path.to_path_buf(),
+        });
     }
 
     let dir = output_path
@@ -302,11 +330,8 @@ async fn download_to_file(
     {
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&basename)
-                && Path::new(&fname)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
-            {
+            // Other programs name their partial files `.part`, so this has to be more specific.
+            if fname.starts_with(&basename) && fname.ends_with(".gdown.part") {
                 existing_parts.push(entry.path());
             }
         }
@@ -315,16 +340,16 @@ async fn download_to_file(
     let tmp_file = if resume && !existing_parts.is_empty() {
         if existing_parts.len() != 1 {
             return Err(Error::InvalidInput(format!(
-                "multiple .part files found for {basename}; remove all but one to resume"
+                "multiple .gdown.part files found for {basename}; remove all but one to resume"
             )));
         }
         existing_parts.into_iter().next().unwrap_or_else(|| {
             resume = false;
-            dir.join(format!("{basename}.part"))
+            dir.join(format!("{basename}.gdown.part"))
         })
     } else {
         resume = false;
-        dir.join(format!("{basename}.part"))
+        dir.join(format!("{basename}.gdown.part"))
     };
 
     // The file closes at the end of this block, before the rename moves it into place.
@@ -334,7 +359,7 @@ async fn download_to_file(
         if resume {
             open_options.append(true);
         } else {
-            // A fresh download restarts from byte zero: a `.part` left behind by a failed
+            // A fresh download restarts from byte zero: a `.gdown.part` left behind by a failed
             // earlier attempt must be truncated here, or the full response body would be
             // appended after the stale partial bytes and the corrupt result renamed into
             // place as if it were the real file.
@@ -377,9 +402,34 @@ async fn download_to_file(
         .await?;
     }
 
-    tokio::fs::rename(&tmp_file, output).await?;
+    move_into_place(&tmp_file, output_path, named_by).await?;
 
     Ok(Some(output.to_string()))
+}
+
+/// Gives a finished download its final name.
+async fn move_into_place(part_file: &Path, output: &Path, named_by: NamedBy) -> Result<()> {
+    if named_by == NamedBy::Caller {
+        return Ok(tokio::fs::rename(part_file, output).await?);
+    }
+
+    // Creating a file fails when anything took the name during the transfer, while a rename would
+    // replace it.
+    // The rename then replaces only this new file.
+    tokio::fs::File::create_new(output)
+        .await
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::AlreadyExists => Error::AlreadyExists {
+                path: output.to_path_buf(),
+            },
+            _ => err.into(),
+        })?;
+    if let Err(err) = tokio::fs::rename(part_file, output).await {
+        // The empty file would pass for a finished download when resuming.
+        tokio::fs::remove_file(output).await?;
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 async fn download_to_stdout(
