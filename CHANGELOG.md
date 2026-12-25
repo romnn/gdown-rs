@@ -5,6 +5,9 @@
 - **A download no longer replaces an existing file unless `-O` names it.** gdown stops before the
   transfer when the name came from the server, also for the files of a folder. Pass `--continue` to
   keep the files that are there, or remove them to download them again.
+- **Partial downloads are named `<output>.gdown.part`.** gdown no longer writes to a `.part` file of
+  another program. It does not continue a `.part` file of an earlier version either: rename that file
+  to continue it.
 - **On Windows, characters that are not allowed in file names become `_`.**
 
 ## v0.1.1

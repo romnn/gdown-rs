@@ -38,7 +38,7 @@ pub struct DownloadOptions {
 /// Exactly one of [`DownloadOptions::url`] and [`DownloadOptions::id`] must be present.
 /// A successful filesystem download returns its output path, while standard-output transfers
 /// return [`None`].
-/// Filesystem transfers use a `.part` file and rename it only after the response is written
+/// Filesystem transfers use a `.gdown.part` file and rename it only after the response is written
 /// successfully.
 /// An existing file is replaced only when [`Options::output`] names it.
 ///
@@ -330,11 +330,8 @@ async fn download_to_file(
     {
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&basename)
-                && Path::new(&fname)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
-            {
+            // Other programs name their partial files `.part`, so this has to be more specific.
+            if fname.starts_with(&basename) && fname.ends_with(".gdown.part") {
                 existing_parts.push(entry.path());
             }
         }
@@ -343,16 +340,16 @@ async fn download_to_file(
     let tmp_file = if resume && !existing_parts.is_empty() {
         if existing_parts.len() != 1 {
             return Err(Error::InvalidInput(format!(
-                "multiple .part files found for {basename}; remove all but one to resume"
+                "multiple .gdown.part files found for {basename}; remove all but one to resume"
             )));
         }
         existing_parts.into_iter().next().unwrap_or_else(|| {
             resume = false;
-            dir.join(format!("{basename}.part"))
+            dir.join(format!("{basename}.gdown.part"))
         })
     } else {
         resume = false;
-        dir.join(format!("{basename}.part"))
+        dir.join(format!("{basename}.gdown.part"))
     };
 
     // The file closes at the end of this block, before the rename moves it into place.
@@ -362,7 +359,7 @@ async fn download_to_file(
         if resume {
             open_options.append(true);
         } else {
-            // A fresh download restarts from byte zero: a `.part` left behind by a failed
+            // A fresh download restarts from byte zero: a `.gdown.part` left behind by a failed
             // earlier attempt must be truncated here, or the full response body would be
             // appended after the stale partial bytes and the corrupt result renamed into
             // place as if it were the real file.

@@ -35,12 +35,29 @@ fn a_name_from_the_server_does_not_replace_a_file() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Browsers and other downloaders use names that end in `.part` as well.
+#[test]
+fn the_partial_file_of_another_program_is_kept() -> eyre::Result<()> {
+    let drive = FakeDrive::start(|_| Reply::file("notes.txt", "theirs"))?;
+    let directory = tempfile::tempdir()?;
+    let part_file = directory.path().join("notes.txt.part");
+    std::fs::write(&part_file, "mine")?;
+
+    drive
+        .gdown(directory.path())
+        .arg("FILE_ID")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&part_file)?, "mine");
+    Ok(())
+}
+
 /// The file appears between the first request and the one that continues the partial file.
 #[test]
 fn a_file_created_during_the_transfer_is_kept() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let notes = directory.path().join("notes.txt");
-    std::fs::write(directory.path().join("notes.txt.part"), "the")?;
+    std::fs::write(directory.path().join("notes.txt.gdown.part"), "the")?;
     let drive = FakeDrive::start({
         let notes = notes.clone();
         let is_continued = AtomicBool::new(false);
