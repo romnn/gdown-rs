@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 use crate::client::{build_client, default_folder_user_agent, sanitize_filename};
-use crate::download::{DownloadOptions, download, ensure_replaces_nothing};
+use crate::download::{DownloadOptions, NamedBy, download_named};
 use crate::error::{Error, Result};
 use crate::parse::{FolderChild, extract_resource_key, is_google_drive_url, parse_folder_page};
 use crate::types::{Options, resolve_url_or_id};
@@ -254,21 +254,25 @@ impl DriveFolder {
     ///
     /// Returns an error if the download fails.
     pub async fn download_by_id(&self, id: &str, output: &Path) -> Result<()> {
+        self.download_id_named(id, output, NamedBy::Caller).await
+    }
+
+    async fn download_id_named(&self, id: &str, output: &Path, named_by: NamedBy) -> Result<()> {
         if let Some(parent) = output.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
         tracing::info!(id = id, output = %output.display(), "downloading from Google Drive");
 
-        download(&DownloadOptions {
+        let opts = DownloadOptions {
             id: Some(id.to_string()),
             options: Options {
                 output: Some(output.to_string_lossy().to_string()),
                 ..self.options.clone()
             },
             ..DownloadOptions::default()
-        })
-        .await?;
+        };
+        download_named(&opts, named_by).await?;
 
         Ok(())
     }
@@ -307,8 +311,8 @@ impl DriveFolder {
                 if child.is_folder() {
                     pending.push((child.id, local_path));
                 } else {
-                    ensure_replaces_nothing(&local_path, self.options.resume)?;
-                    self.download_by_id(&child.id, &local_path).await?;
+                    self.download_id_named(&child.id, &local_path, NamedBy::Server)
+                        .await?;
                     paths.push(local_path);
                 }
             }
@@ -471,7 +475,6 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
             continue;
         }
 
-        ensure_replaces_nothing(&local_path, opts.options.resume)?;
         if opts.options.resume && local_path.is_file() {
             tracing::debug!(path = %local_path.display(), "skipping already downloaded file");
             files.push(local_path.to_string_lossy().to_string());
@@ -499,7 +502,7 @@ pub async fn download_folder(opts: &DownloadFolderOptions) -> Result<Vec<String>
             ..DownloadOptions::default()
         };
 
-        match download(&file_opts).await? {
+        match download_named(&file_opts, NamedBy::Server).await? {
             Some(path) => files.push(path),
             None => {
                 return Err(Error::FileUrlRetrieval(format!(

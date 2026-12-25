@@ -1,5 +1,7 @@
 //! Checks which local files a download may write to when the remote side picks the name.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use color_eyre::eyre;
 
 use crate::fake_drive::{FakeDrive, Reply};
@@ -30,6 +32,51 @@ fn a_name_from_the_server_does_not_replace_a_file() -> eyre::Result<()> {
         .assert()
         .success();
     assert_eq!(std::fs::read_to_string(&notes)?, "theirs");
+    Ok(())
+}
+
+/// The file appears between the first request and the one that continues the partial file.
+#[test]
+fn a_file_created_during_the_transfer_is_kept() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let notes = directory.path().join("notes.txt");
+    std::fs::write(directory.path().join("notes.txt.part"), "the")?;
+    let drive = FakeDrive::start({
+        let notes = notes.clone();
+        let is_continued = AtomicBool::new(false);
+        move |_| {
+            if is_continued.swap(true, Ordering::Relaxed) && std::fs::write(&notes, "mine").is_err()
+            {
+                return Reply::new(500, "cannot create the local file");
+            }
+            Reply::file("notes.txt", "theirs")
+        }
+    })?;
+
+    drive
+        .gdown(directory.path())
+        .args(["FILE_ID", "--continue", "-O"])
+        .arg(format!(".{}", std::path::MAIN_SEPARATOR))
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(&notes)?, "mine");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_link_is_not_replaced() -> eyre::Result<()> {
+    let drive = FakeDrive::start(|_| Reply::file("notes.txt", "theirs"))?;
+    let directory = tempfile::tempdir()?;
+    let notes = directory.path().join("notes.txt");
+    std::os::unix::fs::symlink("unmounted/notes.txt", &notes)?;
+
+    drive
+        .gdown(directory.path())
+        .arg("FILE_ID")
+        .assert()
+        .failure();
+    assert!(notes.is_symlink());
     Ok(())
 }
 

@@ -24,7 +24,10 @@ pub enum Error {
     Parse(String),
 
     /// Something already exists where a file with a remote name would go.
-    #[error("{path} already exists; remove it, or use --continue to skip existing files")]
+    #[error(
+        "{path} already exists; remove it, choose another output with -O, \
+         or keep existing files with --continue"
+    )]
     AlreadyExists {
         /// Local path that the download would have replaced.
         path: PathBuf,
