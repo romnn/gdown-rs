@@ -38,19 +38,19 @@ pub enum Error {
     Extract(String),
 
     /// An HTTP client, request, or response-body operation failed.
-    #[error("HTTP error: {0}")]
+    #[error(transparent)]
     Http(#[from] reqwest::Error),
 
     /// A local filesystem or asynchronous I/O operation failed.
-    #[error("IO error: {0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 
     /// A URL required by a download operation was malformed.
-    #[error("URL parse error: {0}")]
+    #[error(transparent)]
     UrlParse(#[from] url::ParseError),
 
     /// Embedded Google Drive metadata was not valid JSON.
-    #[error("JSON error: {0}")]
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
 
