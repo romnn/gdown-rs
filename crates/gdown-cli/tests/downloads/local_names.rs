@@ -100,8 +100,8 @@ fn a_broken_link_is_not_replaced() -> eyre::Result<()> {
 #[test]
 fn a_folder_download_does_not_replace_a_file() -> eyre::Result<()> {
     let drive = FakeDrive::start(|request| {
-        if request.url.contains("/drive/folders/") {
-            Reply::folder(&[("FILE_ID", "notes.txt")])
+        if request.url.contains("/embeddedfolderview") {
+            Reply::folder(&[("https://drive.google.com/file/d/FILE_ID/view", "notes.txt")])
         } else {
             Reply::file("notes.txt", "theirs")
         }

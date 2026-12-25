@@ -90,10 +90,6 @@ struct Cli {
     #[arg(long)]
     folder: bool,
 
-    /// Allows folder downloads containing 50 or more files.
-    #[arg(long)]
-    ignore_file_limit: bool,
-
     /// Selects the export format for Google Docs, Sheets, or Slides.
     ///
     /// Defaults are `docx` for Docs, `xlsx` for Sheets, and `pptx` for Slides.
@@ -126,6 +122,7 @@ impl Cli {
             verify: !self.no_check_certificate,
             user_agent: self.user_agent.clone(),
             resume: self.resume,
+            format: self.format.clone(),
             progress,
         }
     }
@@ -156,7 +153,6 @@ async fn run(cli: Cli) -> i32 {
             url,
             id,
             options: cli.options(),
-            ignore_file_limit: cli.ignore_file_limit,
         };
         gdown::download_folder(&opts).await.map(|_| ())
     } else {
@@ -164,7 +160,6 @@ async fn run(cli: Cli) -> i32 {
             url,
             id,
             options: cli.options(),
-            format: cli.format,
         };
         download(&opts).await.map(|_| ())
     };

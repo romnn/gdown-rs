@@ -9,6 +9,21 @@
   another program. It does not continue a `.part` file of an earlier version either: rename that file
   to continue it.
 - **On Windows, characters that are not allowed in file names become `_`.**
+- **Folders of any size download completely.** The limit of 50 files is gone, together with
+  `--ignore-file-limit`, `DownloadFolderOptions::ignore_file_limit` and `Error::FolderLimit`: remove
+  them from your calls.
+- **A folder download goes on after a file that fails.** gdown names every missing file at the end and
+  exits with an error.
+- **Files of a folder that have the same name are all kept.** They go into directories that are named
+  after their Google Drive ID.
+- **A slash in the name of a file or folder becomes `_`.** Before, such a file stopped the download of
+  its folder, and such a folder became nested directories.
+- **Google Docs, Sheets and Slides in a folder get the extension of their format, and `--format`
+  applies to them.** In the library, `format` moved from `DownloadOptions` to `Options`.
+- **Folders with empty subfolders download.**
+- **The library links folder entries with `DriveLink`.** `DirEntry::link` replaces `id`, `mime_type` and
+  `is_folder`, and `DriveFolder::list` takes a link. `parse::parse_folder_page` returns the entries, so
+  `FolderChild`, `ParsedFolderPage` and `Error::Json` are gone.
 - **An HTTP error response is an error.** Its body is no longer saved as the file or appended to a
   partial one.
 - **Every Google Drive link downloads what it points to.** Share links, `/preview` links and the

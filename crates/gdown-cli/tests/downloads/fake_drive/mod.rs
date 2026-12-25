@@ -19,6 +19,7 @@ pub struct Request {
     pub range_start: Option<usize>,
 }
 
+#[derive(Clone)]
 pub struct Reply {
     status: u16,
     headers: Vec<String>,
@@ -47,19 +48,21 @@ impl Reply {
             ))
     }
 
-    /// Answers with the page of a folder that holds files with these IDs and names.
-    pub fn folder(files: &[(&str, &str)]) -> Self {
-        let entries: Vec<String> = files
+    /// Answers with the listing of a folder, whose entries are given by their links and names.
+    pub fn folder(entries: &[(&str, &str)]) -> Self {
+        let entries: String = entries
             .iter()
-            .map(|(id, name)| format!(r#"["{id}",null,"{name}","text/plain"]"#))
+            .map(|(link, name)| {
+                formatdoc! {r#"
+                    <div class="flip-entry">
+                      <a href="{link}"><div class="flip-entry-title">{name}</div></a>
+                    </div>
+                "#}
+            })
             .collect();
-        Self::html(&formatdoc! {
-            "
-            <title>shared - Google Drive</title>
-            <script>window['_DRIVE_ivd'] = '[[{}]]';</script>
-            ",
-            entries.join(",")
-        })
+        Self::html(&format!(
+            r#"<title>shared</title><div class="flip-entries">{entries}</div>"#
+        ))
     }
 
     pub fn header(mut self, line: &str) -> Self {

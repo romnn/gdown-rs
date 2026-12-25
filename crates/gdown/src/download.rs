@@ -27,8 +27,6 @@ pub struct DownloadOptions {
     pub id: Option<String>,
     /// Controls output, transport, resumption, and progress reporting.
     pub options: Options,
-    /// Overrides the default export format for Google Docs, Sheets, or Slides.
-    pub format: Option<String>,
 }
 
 /// Downloads one file from Google Drive or another HTTP URL.
@@ -108,7 +106,7 @@ pub(crate) async fn download_named(
                 "{url_origin} is a folder, not a file"
             )));
         }
-        Some(link) => open_drive_file(&client, &link, opts.format.as_deref()).await?,
+        Some(link) => open_drive_file(&client, &link, opts.options.format.as_deref()).await?,
         None => RemoteFile {
             response: request_file(&client, &url_origin, 0).await?,
             url: url_origin.clone(),
